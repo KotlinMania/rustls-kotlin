@@ -1,10 +1,13 @@
 // port-lint: source error.rs
 package io.github.kotlinmania.rustls
 
-import io.github.kotlinmania.rustls.crypto.KeyExchangeAlgorithm
-import io.github.kotlinmania.rustls.pki.AlgorithmIdentifier
-import io.github.kotlinmania.rustls.pki.ServerName
-import io.github.kotlinmania.rustls.pki.UnixTime
+import io.github.kotlinmania.rustls.enums.AlertDescription
+import io.github.kotlinmania.rustls.enums.ContentType
+import io.github.kotlinmania.rustls.enums.HandshakeType
+import io.github.kotlinmania.rustls.msgs.handshake.KeyExchangeAlgorithm
+import io.github.kotlinmania.rustlspkitypes.AlgorithmIdentifier
+import io.github.kotlinmania.rustlspkitypes.ServerName
+import io.github.kotlinmania.rustlspkitypes.UnixTime
 
 /**
  * Inconsistent keys error reason.

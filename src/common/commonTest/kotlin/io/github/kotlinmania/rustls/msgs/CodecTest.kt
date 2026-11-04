@@ -1,7 +1,15 @@
-// port-lint: tests msgs/codec.rs
 package io.github.kotlinmania.rustls.msgs
 
 import io.github.kotlinmania.rustls.InvalidMessage
+import io.github.kotlinmania.rustls.msgs.codec.LengthPrefixedBuffer
+import io.github.kotlinmania.rustls.msgs.codec.ListLength
+import io.github.kotlinmania.rustls.msgs.codec.Reader
+import io.github.kotlinmania.rustls.msgs.codec.U24
+import io.github.kotlinmania.rustls.msgs.codec.codecUByte
+import io.github.kotlinmania.rustls.msgs.codec.codecUInt
+import io.github.kotlinmania.rustls.msgs.codec.codecULong
+import io.github.kotlinmania.rustls.msgs.codec.codecUShort
+import io.github.kotlinmania.rustls.msgs.codec.encode
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -13,70 +21,72 @@ import kotlin.test.assertTrue
 class CodecTest {
     @Test
     fun interruptedLengthPrefixedBufferLeavesMaximumLength() {
-        val buf = OutputBuffer()
-        val nested = LengthPrefixedBuffer(ListLength.U16, buf)
-        nested.buf.add(0xaa.toByte())
+        val buf = mutableListOf<UByte>()
+        val nested = LengthPrefixedBuffer.new(ListLength.U16, buf)
+        nested.buf.add(0xaa.toUByte())
         assertEquals(3, nested.buf.size)
-        assertEquals(0xff.toByte(), nested.buf[0])
-        assertEquals(0xff.toByte(), nested.buf[1])
-        assertEquals(0xaa.toByte(), nested.buf[2])
+        assertEquals(0xff.toUByte(), nested.buf[0])
+        assertEquals(0xff.toUByte(), nested.buf[1])
+        assertEquals(0xaa.toUByte(), nested.buf[2])
 
-        nested.finish()
+        nested.close()
         assertEquals(3, buf.size)
-        assertEquals(0x00.toByte(), buf[0])
-        assertEquals(0x01.toByte(), buf[1])
-        assertEquals(0xaa.toByte(), buf[2])
+        assertEquals(0x00.toUByte(), buf[0])
+        assertEquals(0x01.toUByte(), buf[1])
+        assertEquals(0xaa.toUByte(), buf[2])
     }
 
     @Test
     fun readerBasics() {
         val bytes = byteArrayOf(1, 2, 3, 4, 5)
-        val reader = Reader(bytes)
+        val reader = Reader.init(bytes)
 
         assertEquals(0, reader.used())
         assertEquals(5, reader.left())
         assertTrue(reader.anyLeft())
 
-        val sub = reader.sub(2)
+        val sub = reader.sub(2).getOrThrow()
         assertEquals(2, reader.used())
         assertEquals(3, reader.left())
         assertEquals(2, sub.left())
-        assertContentEquals(byteArrayOf(1, 2), sub.rest())
+        assertContentEquals(byteArrayOf(1, 2), sub.rest().asBytes())
 
         val next = reader.take(2)
-        assertContentEquals(byteArrayOf(3, 4), next)
+        assertContentEquals(byteArrayOf(3, 4), next?.asBytes())
 
         val rest = reader.rest()
-        assertContentEquals(byteArrayOf(5), rest)
+        assertContentEquals(byteArrayOf(5), rest.asBytes())
         assertFalse(reader.anyLeft())
-        reader.expectEmpty("test")
+        reader.expectEmpty("test").getOrThrow()
 
         assertNull(reader.take(1))
     }
 
     @Test
     fun readerExpectEmptyFailsOnTrailing() {
-        val reader = Reader(byteArrayOf(1))
+        val reader = Reader.init(byteArrayOf(1))
         assertFailsWith<InvalidMessage.TrailingData> {
-            reader.expectEmpty("test")
+            reader.expectEmpty("test").getOrThrow()
         }
     }
 
     @Test
     fun primitivesRoundTrip() {
-        val buf = OutputBuffer()
-        Codecs.encodeU8(42u, buf)
-        Codecs.encodeU16(1234u, buf)
-        Codecs.encodeU24(U24(56789u), buf)
-        Codecs.encodeU32(987654321u, buf)
-        Codecs.encodeU64(1234567890123456789uL, buf)
+        val buf = mutableListOf<UByte>()
+        42u.toUByte().encode(buf)
+        1234u.toUShort().encode(buf)
+        U24(56789u).encode(buf)
+        987654321u.encode(buf)
+        1234567890123456789uL.encode(buf)
 
-        val reader = Reader(buf.toByteArray())
-        assertEquals(42u.toUByte(), Codecs.readU8(reader))
-        assertEquals(1234u.toUShort(), Codecs.readU16(reader))
-        assertEquals(U24(56789u), Codecs.readU24(reader))
-        assertEquals(987654321u, Codecs.readU32(reader))
-        assertEquals(1234567890123456789uL, Codecs.readU64(reader))
-        reader.expectEmpty("primitives")
+        val reader = Reader.init(buf.asBytes())
+        assertEquals(42u.toUByte(), codecUByte(reader).getOrThrow())
+        assertEquals(1234u.toUShort(), codecUShort(reader).getOrThrow())
+        assertEquals(56789u, U24.read(reader).getOrThrow().value)
+        assertEquals(987654321u, codecUInt(reader).getOrThrow())
+        assertEquals(1234567890123456789uL, codecULong(reader).getOrThrow())
+        reader.expectEmpty("primitives").getOrThrow()
     }
 }
+
+private fun List<UByte>.asBytes(): ByteArray = map { it.toByte() }.toByteArray()

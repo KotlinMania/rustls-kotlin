@@ -1,20 +1,17 @@
 package consumer
 
-import io.github.kotlinmania.androidsystemproperties.AndroidSystemProperties
-import io.github.kotlinmania.asynctrait.InferredBound
-import io.github.kotlinmania.asynctrait.asyncTrait
-import io.github.kotlinmania.asynctrait.asyncTraitOrThrow
-import io.github.kotlinmania.procmacro2.TokenStream
-import io.github.kotlinmania.quote.ToTokens
-import io.github.kotlinmania.quote.quote
-import io.github.kotlinmania.syn.TokenStreamParseResult
+import io.github.kotlinmania.rustls.CertificateError
+import io.github.kotlinmania.rustls.enums.AlertDescription
+import io.github.kotlinmania.rustls.enums.ProtocolVersion
+import io.github.kotlinmania.rustls.msgs.alert.AlertMessagePayload
+import io.github.kotlinmania.rustls.msgs.enums.AlertLevel
+import io.github.kotlinmania.rustlspkitypes.UnixTime
 
-fun expandedResult(): TokenStreamParseResult =
-    asyncTrait(quote(""), quote("trait Consumer { async fn run(&self); }"))
+fun negotiatedVersion(): ProtocolVersion = ProtocolVersion.from(0x0304u)
 
-fun expandedTokens(): TokenStream =
-    asyncTraitOrThrow(quote(""), quote("trait Consumer { async fn run(&self); }"))
+fun fatalHandshakeAlert(): AlertMessagePayload =
+    AlertMessagePayload(AlertLevel.Fatal, AlertDescription.HandshakeFailure)
 
-fun inferredBound(): ToTokens = InferredBound.Send
-
-fun invalidProperty(): String? = AndroidSystemProperties.new().get("ro.product\u0000model")
+// UnixTime must resolve through Rustls's published public dependency metadata.
+fun expiredCertificate(time: UnixTime, notAfter: UnixTime): CertificateError =
+    CertificateError.ExpiredContext(time, notAfter)

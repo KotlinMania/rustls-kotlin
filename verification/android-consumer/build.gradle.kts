@@ -16,14 +16,13 @@ plugins {
 providers.gradleProperty("consumerBuildRoot").orNull?.let { layout.buildDirectory.set(file(it)) }
 val expectedVersions =
     mapOf(
-        "async-trait-kotlin" to providers.gradleProperty("asyncVersion").get(),
-        "android-system-properties-kotlin" to providers.gradleProperty("systemPropertiesVersion").get(),
+        "rustls-kotlin" to providers.gradleProperty("rustlsVersion").get(),
     )
 kotlin {
     jvmToolchain(21)
     compilerOptions { allWarningsAsErrors.set(true) }
     android {
-        namespace = "io.github.kotlinmania.template.publicationconsumer"
+        namespace = "io.github.kotlinmania.rustls.publicationconsumer"
         compileSdk = providers.gradleProperty("consumerCompileSdk").get().toInt()
         minSdk = 24
         withHostTestBuilder { sourceSetTreeName = "test" }
@@ -109,7 +108,7 @@ kotlin.targets.named("android") {
                         selections += "${owner.group}:${owner.module}:${owner.version} $attributes"
                     }
                 check(selections.size == expectedVersions.size) { "Not every root dependency selected an Android AAR" }
-                val expected = setOf("publishedAsyncResultAndQuoteApi", "publishedThrowingApi", "publishedAndroidPropertyInputValidation")
+                val expected = setOf("publishedProtocolOrdinals", "publishedAlertCodec", "publishedPkiSignatureDependency")
                 val executed = mutableSetOf<String>()
                 check(hostTests.size == 1)
                 val parser = DocumentBuilderFactory.newInstance().newDocumentBuilder()

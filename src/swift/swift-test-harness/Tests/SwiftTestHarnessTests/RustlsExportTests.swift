@@ -1,31 +1,22 @@
 import Testing
 import Rustls
 
-@Suite("Rustls Swift Export Smoke Tests")
+@Suite("Rustls protocol enums")
 struct RustlsExportTests {
-    @Test("Rustls swift module imports cleanly")
-    func swiftModuleLoads() {
-        #expect(Bool(true))
+    @Test("The upstream content-type byte range is represented by known values")
+    func contentTypes() {
+        for raw in UInt8(20)...UInt8(24) {
+            let value = enums.ContentType.Companion.shared.from(x: raw)
+            #expect(value.asStr() != nil)
+        }
+        #expect(enums.ContentType.Companion.shared.from(x: 255).asStr() == nil)
     }
 
-    @Test("Rustls exported types instantiate cleanly")
-    func exportedTypesInstantiate() {
-        let alert = AlertDescription.Companion.shared.CloseNotify
-        #expect(alert.value == 0)
-
-        let handshake = HandshakeType.Companion.shared.ClientHello
-        #expect(handshake.value == 1)
-
-        let contentType = ContentType.Companion.shared.Handshake
-        #expect(contentType.value == 0x16)
-
-        let version = ProtocolVersion.Companion.shared.TLSv1_3
-        #expect(version.value == 0x0304)
-
-        let scheme = SignatureScheme.Companion.shared.ED25519
-        #expect(scheme.supportedInTls13() == true)
-
-        let payload = msgs.Payload.Companion.shared.empty()
-        #expect(payload.intoVec().size == 0)
+    @Test("Source protocol ordinals preserve their names and unknown values")
+    func protocolOrdinals() {
+        #expect(enums.AlertDescription.Companion.shared.from(x: 40).asStr() == "HandshakeFailure")
+        #expect(ExportedKotlinPackages.io.github.kotlinmania.rustls.msgs.enums.AlertLevel.Companion.shared.from(x: 2).asStr() == "Fatal")
+        #expect(enums.ProtocolVersion.Companion.shared.from(x: 0x0304).asStr() == "TLSv1_3")
+        #expect(enums.ProtocolVersion.Companion.shared.from(x: 0xfefe).asStr() == nil)
     }
 }

@@ -10,7 +10,7 @@ This is a Kotlin Multiplatform line-by-line transliteration port of [`rustls/rus
 
 ### Porting status
 
-This is an **in-progress port**. The goal is feature parity with the upstream Rust crate while providing a native Kotlin Multiplatform API. Every Kotlin file carries a `// port-lint: source <path>` header naming its upstream Rust counterpart so the AST-distance tool can track provenance.
+This is an **in-progress port**. The goal is feature parity with the upstream Rust crate while providing a native Kotlin Multiplatform API. Leaf-file ports carry a `// port-lint: source <path>` header; module-root implementations are split into focused Kotlin files. The current implementation includes protocol codecs, enums, payloads, SHA-2/HMAC backends, TLS 1.3 HKDF and TLS 1.2 PRF. Client/server connections, record encryption and certificate verification are still incomplete; this revision does not provide a complete TLS engine.
 
 ---
 
@@ -252,7 +252,7 @@ have any comments or questions on the Code of Conduct.
 
 ```kotlin
 dependencies {
-    implementation("io.github.kotlinmania:rustls-kotlin:0.1.1")
+    implementation("io.github.kotlinmania:rustls-kotlin:0.1.2-engine-foundation-20261104")
 }
 ```
 
@@ -275,7 +275,7 @@ dependencies {
 
 ### Porting guidelines
 
-See [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md) for translator discipline, port-lint header convention, and Rust → Kotlin idiom mapping.
+See [AGENTS.md](AGENTS.md) for translator discipline, port-lint header convention, and Rust → Kotlin idiom mapping.
 
 ### License
 

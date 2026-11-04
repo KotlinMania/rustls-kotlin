@@ -1,7 +1,14 @@
-// port-lint: tests enums.rs
 package io.github.kotlinmania.rustls
 
-import io.github.kotlinmania.rustls.msgs.Reader
+import io.github.kotlinmania.rustls.enums.AlertDescription
+import io.github.kotlinmania.rustls.enums.CertificateCompressionAlgorithm
+import io.github.kotlinmania.rustls.enums.CertificateType
+import io.github.kotlinmania.rustls.enums.ContentType
+import io.github.kotlinmania.rustls.enums.HandshakeType
+import io.github.kotlinmania.rustls.enums.ProtocolVersion
+import io.github.kotlinmania.rustls.enums.SignatureAlgorithm
+import io.github.kotlinmania.rustls.enums.SignatureScheme
+import io.github.kotlinmania.rustls.msgs.codec.Reader
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -13,16 +20,16 @@ class EnumsTest {
         val signatureAlgorithms =
             listOf(
                 SignatureAlgorithm.Anonymous,
-                SignatureAlgorithm.RSA,
-                SignatureAlgorithm.DSA,
-                SignatureAlgorithm.ECDSA,
-                SignatureAlgorithm.ED25519,
-                SignatureAlgorithm.ED448,
+                SignatureAlgorithm.Rsa,
+                SignatureAlgorithm.Dsa,
+                SignatureAlgorithm.Ecdsa,
+                SignatureAlgorithm.Ed25519,
+                SignatureAlgorithm.Ed448,
             )
         for (item in signatureAlgorithms) {
-            val encoded = SignatureAlgorithm.getEncoding(item)
+            val encoded = item.getEncoding()
             assertEquals(1, encoded.size)
-            val decoded = SignatureAlgorithm.read(Reader(encoded))
+            val decoded = SignatureAlgorithm.read(Reader.init(encoded)).getOrThrow()
             assertEquals(item, decoded)
         }
 
@@ -35,9 +42,9 @@ class EnumsTest {
                 ContentType.Heartbeat,
             )
         for (item in contentTypes) {
-            val encoded = ContentType.getEncoding(item)
+            val encoded = item.getEncoding()
             assertEquals(1, encoded.size)
-            val decoded = ContentType.read(Reader(encoded))
+            val decoded = ContentType.read(Reader.init(encoded)).getOrThrow()
             assertEquals(item, decoded)
         }
 
@@ -65,9 +72,9 @@ class EnumsTest {
                 HandshakeType.MessageHash,
             )
         for (item in handshakeTypes) {
-            val encoded = HandshakeType.getEncoding(item)
+            val encoded = item.getEncoding()
             assertEquals(1, encoded.size)
-            val decoded = HandshakeType.read(Reader(encoded))
+            val decoded = HandshakeType.read(Reader.init(encoded)).getOrThrow()
             assertEquals(item, decoded)
         }
 
@@ -110,9 +117,9 @@ class EnumsTest {
                 AlertDescription.EncryptedClientHelloRequired,
             )
         for (item in alertDescriptions) {
-            val encoded = AlertDescription.getEncoding(item)
+            val encoded = item.getEncoding()
             assertEquals(1, encoded.size)
-            val decoded = AlertDescription.read(Reader(encoded))
+            val decoded = AlertDescription.read(Reader.init(encoded)).getOrThrow()
             assertEquals(item, decoded)
         }
 
@@ -123,9 +130,9 @@ class EnumsTest {
                 CertificateCompressionAlgorithm.Zstd,
             )
         for (item in certCompAlgs) {
-            val encoded = CertificateCompressionAlgorithm.getEncoding(item)
+            val encoded = item.getEncoding()
             assertEquals(2, encoded.size)
-            val decoded = CertificateCompressionAlgorithm.read(Reader(encoded))
+            val decoded = CertificateCompressionAlgorithm.read(Reader.init(encoded)).getOrThrow()
             assertEquals(item, decoded)
         }
 
@@ -135,9 +142,9 @@ class EnumsTest {
                 CertificateType.RawPublicKey,
             )
         for (item in certTypes) {
-            val encoded = CertificateType.getEncoding(item)
+            val encoded = item.getEncoding()
             assertEquals(1, encoded.size)
-            val decoded = CertificateType.read(Reader(encoded))
+            val decoded = CertificateType.read(Reader.init(encoded)).getOrThrow()
             assertEquals(item, decoded)
         }
     }
@@ -145,42 +152,42 @@ class EnumsTest {
     @Test
     fun tls13SignatureRestrictions() {
         // rsa-pkcs1 denied
-        assertFalse(SignatureScheme.RSA_PKCS1_SHA1.supportedInTls13())
-        assertFalse(SignatureScheme.RSA_PKCS1_SHA256.supportedInTls13())
-        assertFalse(SignatureScheme.RSA_PKCS1_SHA384.supportedInTls13())
-        assertFalse(SignatureScheme.RSA_PKCS1_SHA512.supportedInTls13())
+        assertFalse(SignatureScheme.RsaPkcs1Sha1.supportedInTls13())
+        assertFalse(SignatureScheme.RsaPkcs1Sha256.supportedInTls13())
+        assertFalse(SignatureScheme.RsaPkcs1Sha384.supportedInTls13())
+        assertFalse(SignatureScheme.RsaPkcs1Sha512.supportedInTls13())
 
         // dsa / anonymous denied
-        assertFalse(SignatureScheme(0x0202u).supportedInTls13())
-        assertFalse(SignatureScheme(0x0402u).supportedInTls13())
-        assertFalse(SignatureScheme(0x0502u).supportedInTls13())
-        assertFalse(SignatureScheme(0x0602u).supportedInTls13())
+        assertFalse(SignatureScheme.from(0x0202u).supportedInTls13())
+        assertFalse(SignatureScheme.from(0x0402u).supportedInTls13())
+        assertFalse(SignatureScheme.from(0x0502u).supportedInTls13())
+        assertFalse(SignatureScheme.from(0x0602u).supportedInTls13())
 
         // sha1, md5, none, sha224 denied
-        assertFalse(SignatureScheme.ECDSA_SHA1_Legacy.supportedInTls13())
-        assertFalse(SignatureScheme(0x0101u).supportedInTls13())
-        assertFalse(SignatureScheme(0x0103u).supportedInTls13())
-        assertFalse(SignatureScheme(0x0301u).supportedInTls13())
-        assertFalse(SignatureScheme(0x0303u).supportedInTls13())
+        assertFalse(SignatureScheme.EcdsaSha1Legacy.supportedInTls13())
+        assertFalse(SignatureScheme.from(0x0101u).supportedInTls13())
+        assertFalse(SignatureScheme.from(0x0103u).supportedInTls13())
+        assertFalse(SignatureScheme.from(0x0301u).supportedInTls13())
+        assertFalse(SignatureScheme.from(0x0303u).supportedInTls13())
 
         // allowable
-        assertTrue(SignatureScheme.RSA_PSS_SHA256.supportedInTls13())
-        assertTrue(SignatureScheme.RSA_PSS_SHA384.supportedInTls13())
-        assertTrue(SignatureScheme.RSA_PSS_SHA512.supportedInTls13())
-        assertTrue(SignatureScheme.ED25519.supportedInTls13())
-        assertTrue(SignatureScheme.ED448.supportedInTls13())
-        assertTrue(SignatureScheme.ECDSA_NISTP256_SHA256.supportedInTls13())
-        assertTrue(SignatureScheme.ECDSA_NISTP384_SHA384.supportedInTls13())
-        assertTrue(SignatureScheme.ECDSA_NISTP521_SHA512.supportedInTls13())
+        assertTrue(SignatureScheme.RsaPssSha256.supportedInTls13())
+        assertTrue(SignatureScheme.RsaPssSha384.supportedInTls13())
+        assertTrue(SignatureScheme.RsaPssSha512.supportedInTls13())
+        assertTrue(SignatureScheme.Ed25519.supportedInTls13())
+        assertTrue(SignatureScheme.Ed448.supportedInTls13())
+        assertTrue(SignatureScheme.EcdsaNistp256Sha256.supportedInTls13())
+        assertTrue(SignatureScheme.EcdsaNistp384Sha384.supportedInTls13())
+        assertTrue(SignatureScheme.EcdsaNistp521Sha512.supportedInTls13())
     }
 
     @Test
     fun signatureSchemeAlgorithm() {
-        assertEquals(SignatureAlgorithm.RSA, SignatureScheme.RSA_PKCS1_SHA1.algorithm())
-        assertEquals(SignatureAlgorithm.RSA, SignatureScheme.RSA_PSS_SHA256.algorithm())
-        assertEquals(SignatureAlgorithm.ECDSA, SignatureScheme.ECDSA_NISTP256_SHA256.algorithm())
-        assertEquals(SignatureAlgorithm.ED25519, SignatureScheme.ED25519.algorithm())
-        assertEquals(SignatureAlgorithm.ED448, SignatureScheme.ED448.algorithm())
-        assertEquals(SignatureAlgorithm(0u), SignatureScheme(0x1234u).algorithm())
+        assertEquals(SignatureAlgorithm.Rsa, SignatureScheme.RsaPkcs1Sha1.algorithm())
+        assertEquals(SignatureAlgorithm.Rsa, SignatureScheme.RsaPssSha256.algorithm())
+        assertEquals(SignatureAlgorithm.Ecdsa, SignatureScheme.EcdsaNistp256Sha256.algorithm())
+        assertEquals(SignatureAlgorithm.Ed25519, SignatureScheme.Ed25519.algorithm())
+        assertEquals(SignatureAlgorithm.Ed448, SignatureScheme.Ed448.algorithm())
+        assertEquals(SignatureAlgorithm.Unknown(0u), SignatureScheme.from(0x1234u).algorithm())
     }
 }

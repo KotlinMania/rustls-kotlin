@@ -1,8 +1,11 @@
 // port-lint: tests error.rs
 package io.github.kotlinmania.rustls
 
-import io.github.kotlinmania.rustls.pki.ServerName
-import io.github.kotlinmania.rustls.pki.UnixTime
+import io.github.kotlinmania.rustls.enums.AlertDescription
+import io.github.kotlinmania.rustls.enums.ContentType
+import io.github.kotlinmania.rustls.enums.HandshakeType
+import io.github.kotlinmania.rustlspkitypes.ServerName
+import io.github.kotlinmania.rustlspkitypes.UnixTime
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -36,20 +39,20 @@ class ErrorTest {
                 ),
                 Error.InvalidCertificate(
                     CertificateError.NotValidYetContext(
-                        time = UnixTime(300),
-                        notBefore = UnixTime(320),
+                        time = UnixTime(300uL),
+                        notBefore = UnixTime(320uL),
                     ),
                 ),
                 Error.InvalidCertificate(
                     CertificateError.ExpiredContext(
-                        time = UnixTime(320),
-                        notAfter = UnixTime(300),
+                        time = UnixTime(320uL),
+                        notAfter = UnixTime(300uL),
                     ),
                 ),
                 Error.InvalidCertificate(
                     CertificateError.ExpiredRevocationListContext(
-                        time = UnixTime(320),
-                        nextUpdate = UnixTime(300),
+                        time = UnixTime(320uL),
+                        nextUpdate = UnixTime(300uL),
                     ),
                 ),
                 Error.InvalidCertificate(CertificateError.InvalidOcspResponse),
