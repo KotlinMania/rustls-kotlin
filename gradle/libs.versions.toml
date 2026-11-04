@@ -10,6 +10,7 @@ ktlint = "14.2.0"
 ktlintEngine = "1.8.0"
 kotlinxBenchmark = "0.5.0"
 zeroize = "0.1.1"
+rustlsPkiTypes = "0.1.2-rustls-engine-20261104"
 
 [plugins]
 android-kotlin-multiplatform-library = { id = "com.android.kotlin.multiplatform.library", version.ref = "androidKmp" }
@@ -31,6 +32,8 @@ kotlinx-benchmark-runtime = { module = "org.jetbrains.kotlinx:kotlinx-benchmark-
 kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
 zeroize-kotlin = { module = "io.github.kotlinmania:zeroize-kotlin", version.ref = "zeroize" }
 
+rustls-pki-types-kotlin = { module = "io.github.kotlinmania:rustls-pki-types-kotlin", version.ref = "rustlsPkiTypes" }
+
 [bundles]
 rustls-commonMain = [
   "zeroize-kotlin",
@@ -38,3 +41,5 @@ rustls-commonMain = [
   "kotlinx-datetime",
   "collections-immutable",
 ]
+
+rustls-commonMainApi = ["rustls-pki-types-kotlin"]

@@ -1,8 +1,7 @@
-// port-lint: source lib.rs
 package io.github.kotlinmania.rustls
 
 /**
- * Top-level Rustls namespace and version constants.
+ * Library version metadata.
  */
 public object Rustls {
     public const val VERSION: String = "0.23.36"
