@@ -26,6 +26,8 @@ public interface TimeProvider {
  * Default `TimeProvider` implementation that uses the system clock
  */
 public class DefaultTimeProvider : TimeProvider {
+    public override fun toString(): String = "DefaultTimeProvider"
+
     public override fun currentTime(): UnixTime? {
         return UnixTime.now()
     }

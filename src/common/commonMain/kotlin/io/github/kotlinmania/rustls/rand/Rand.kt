@@ -15,7 +15,7 @@ internal fun randomVec(secureRandom: SecureRandom, len: Int): Result<ByteArray> 
 }
 
 /**
- * Return a uniformly random [u32].
+ * Return a uniformly random [UInt].
  */
 internal fun randomU32(secureRandom: SecureRandom): Result<UInt> {
     val buf = ByteArray(4)
@@ -24,7 +24,7 @@ internal fun randomU32(secureRandom: SecureRandom): Result<UInt> {
 }
 
 /**
- * Return a uniformly random [u16].
+ * Return a uniformly random [UShort].
  */
 internal fun randomU16(secureRandom: SecureRandom): Result<UShort> {
     val buf = ByteArray(2)
@@ -35,4 +35,6 @@ internal fun randomU16(secureRandom: SecureRandom): Result<UShort> {
 /**
  * Random material generation failed.
  */
-public class GetRandomFailed : Exception("random material generation failed")
+public class GetRandomFailed : Exception("random material generation failed") {
+    public override fun toString(): String = "GetRandomFailed"
+}
