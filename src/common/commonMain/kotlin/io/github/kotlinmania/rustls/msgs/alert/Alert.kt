@@ -8,8 +8,8 @@ import io.github.kotlinmania.rustls.msgs.codec.Reader
 import io.github.kotlinmania.rustls.msgs.enums.AlertLevel
 
 public class AlertMessagePayload(
-    public val level: AlertLevel,
-    public val description: AlertDescription,
+    public var level: AlertLevel,
+    public var description: AlertDescription,
 ) : Codec {
     override fun toString(): String = StringBuilder().also { fmt(it) }.toString()
 

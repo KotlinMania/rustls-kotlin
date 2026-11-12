@@ -61,7 +61,6 @@ public class Output private constructor(
         /**
          * Maximum supported hash output size: supports up to SHA512.
          */
-        public fun new(bytes: ByteArray): Output = new(bytes.map { it.toUByte() })
 
         public const val MAX_LEN: Int = 64
     }

@@ -58,6 +58,8 @@ public sealed class InvalidMessage(
 ) : Exception(message) {
     public object BorrowKeyData : InvalidMessage("borrow key data")
 
+    public object CertificatePayloadTooLarge : InvalidMessage("certificate payload too large")
+
     public object ExpectedKeyUpdate : InvalidMessage("expected key update")
 
     public object HandshakePayloadTooLarge : InvalidMessage("handshake payload too large")
@@ -282,17 +284,49 @@ public sealed class CertificateError {
 
     public object Expired : CertificateError()
 
+    /**
+     * The current time is after the `notAfter` time in the certificate.
+     *
+     * This variant is semantically the same as `Expired`, but includes
+     * extra data to improve error reports.
+     */
     public data class ExpiredContext(
         public val time: UnixTime,
         public val notAfter: UnixTime,
-    ) : CertificateError()
+    ) : CertificateError() {
+        public override fun toString(): String {
+            val f = StringBuilder()
+
+            val time = this.time
+            val notAfter = this.notAfter
+            f.append("certificate expired: verification time ${time.asSecs()} (UNIX), but certificate is not valid after ${notAfter.asSecs()} (${if (time.asSecs() >= notAfter.asSecs()) time.asSecs() - notAfter.asSecs() else 0uL} seconds ago)")
+
+            return f.toString()
+        }
+    }
 
     public object NotValidYet : CertificateError()
 
+    /**
+     * The current time is before the `notBefore` time in the certificate.
+     *
+     * This variant is semantically the same as `NotValidYet`, but includes
+     * extra data to improve error reports.
+     */
     public data class NotValidYetContext(
         public val time: UnixTime,
         public val notBefore: UnixTime,
-    ) : CertificateError()
+    ) : CertificateError() {
+        public override fun toString(): String {
+            val f = StringBuilder()
+
+            val time1 = this.time
+            val notBefore = this.notBefore
+            f.append("certificate not valid yet: verification time ${time1.asSecs()} (UNIX), but certificate is not valid before ${notBefore.asSecs()} (${if (notBefore.asSecs() >= time1.asSecs()) notBefore.asSecs() - time1.asSecs() else 0uL} seconds in future)")
+
+            return f.toString()
+        }
+    }
 
     public object Revoked : CertificateError()
 
@@ -304,10 +338,26 @@ public sealed class CertificateError {
 
     public object ExpiredRevocationList : CertificateError()
 
+    /**
+     * The certificate's revocation status could not be determined, because the CRL is expired.
+     *
+     * This variant is semantically the same as `ExpiredRevocationList`, but includes
+     * extra data to improve error reports.
+     */
     public data class ExpiredRevocationListContext(
         public val time: UnixTime,
         public val nextUpdate: UnixTime,
-    ) : CertificateError()
+    ) : CertificateError() {
+        public override fun toString(): String {
+            val f = StringBuilder()
+
+            val time2 = this.time
+            val nextUpdate = this.nextUpdate
+            f.append("certificate revocation list expired: verification time ${time2.asSecs()} (UNIX), but CRL is not valid after ${nextUpdate.asSecs()} (${if (time2.asSecs() >= nextUpdate.asSecs()) time2.asSecs() - nextUpdate.asSecs() else 0uL} seconds ago)")
+
+            return f.toString()
+        }
+    }
 
     public object BadSignature : CertificateError()
 
@@ -344,17 +394,80 @@ public sealed class CertificateError {
 
     public object NotValidForName : CertificateError()
 
+    /**
+     * The subject names in an end-entity certificate do not include
+     * the expected name.
+     *
+     * This variant is semantically the same as `NotValidForName`, but includes
+     * extra data to improve error reports.
+     */
     public data class NotValidForNameContext(
         public val expected: ServerName,
         public val presented: List<String>,
-    ) : CertificateError()
+    ) : CertificateError() {
+        public override fun toString(): String {
+            val f = StringBuilder()
+
+            val expected = this.expected
+            val presented = this.presented
+            f.append("certificate not valid for name \"${expected.toStr()}\"; certificate ")
+            run {
+                val matchVal = presented
+                when {
+                    matchVal.isEmpty() -> f.append("is not valid for any names (according to its subjectAltName extension)")
+                    matchVal.size == 1 -> {
+                        val one = matchVal[0]
+                        f.append("is only valid for $one")
+                    }
+                    else -> {
+                        val many = matchVal
+                        f.append("is only valid for ")
+                        val n = many.size
+                        val allButLast = many.subList(0, n - 1)
+                        val last = many[n - 1]
+                        for ((i, name) in allButLast.withIndex()) {
+                            f.append("$name")
+                            if (i < n - 2) {
+                                f.append(", ")
+                            }
+                        }
+                        f.append(" or $last")
+                    }
+                }
+            }
+
+            return f.toString()
+        }
+    }
 
     public object InvalidPurpose : CertificateError()
 
+    /**
+     * The certificate is being used for a different purpose than allowed.
+     *
+     * This variant is semantically the same as `InvalidPurpose`, but includes
+     * extra data to improve error reports.
+     */
     public data class InvalidPurposeContext(
         public val required: ExtendedKeyPurpose,
         public val presented: List<ExtendedKeyPurpose>,
-    ) : CertificateError()
+    ) : CertificateError() {
+        public override fun toString(): String {
+            val f = StringBuilder()
+
+            val required = this.required
+            val presented1 = this.presented
+            f.append("certificate does not allow extended key usage for $required, allows ")
+            for ((i1, eku) in presented1.withIndex()) {
+                if (i1 > 0) {
+                    f.append(", ")
+                }
+                f.append("$eku")
+            }
+
+            return f.toString()
+        }
+    }
 
     public object InvalidOcspResponse : CertificateError()
 

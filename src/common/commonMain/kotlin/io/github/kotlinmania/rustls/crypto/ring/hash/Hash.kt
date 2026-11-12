@@ -1,4 +1,6 @@
 // port-lint: source crypto/ring/hash.rs
+@file:OptIn(ExperimentalUnsignedTypes::class)
+
 package io.github.kotlinmania.rustls.crypto.ring.hash
 
 import io.github.kotlinmania.rustls.crypto.hash.Output
@@ -65,7 +67,7 @@ private class Context(
     private fun active(): DigestState = checkNotNull(digest) { "hash context has been consumed" }
 }
 
-private fun convert(value: ByteArray): Output = Output.new(value)
+private fun convert(value: ByteArray): Output = Output.new(value.asUByteArray().asList())
 
 private sealed interface DigestState {
     fun update(data: ByteArray)

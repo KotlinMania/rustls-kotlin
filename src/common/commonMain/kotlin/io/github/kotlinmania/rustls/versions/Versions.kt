@@ -10,14 +10,16 @@ import io.github.kotlinmania.rustls.enums.ProtocolVersion
  * the [ALL_VERSIONS] array, as well as individually as [TLS12]
  * and [TLS13].
  */
-@ConsistentCopyVisibility
-public data class SupportedProtocolVersion internal constructor(
+public class SupportedProtocolVersion internal constructor(
     /**
      * The TLS enumeration naming this version.
      */
     public val version: ProtocolVersion,
 ) {
     public fun eq(other: SupportedProtocolVersion): Boolean = this.version == other.version
+
+    public override fun equals(other: Any?): Boolean = other is SupportedProtocolVersion && eq(other)
+    public override fun hashCode(): Int = version.hashCode()
 
     public fun fmt(f: StringBuilder) {
         this.version.fmt(f)
@@ -50,9 +52,9 @@ public val ALL_VERSIONS: List<SupportedProtocolVersion> = listOf(TLS13, TLS12)
  */
 public val DEFAULT_VERSIONS: List<SupportedProtocolVersion> = ALL_VERSIONS
 
-internal class EnabledVersions(
-    public var tls12: SupportedProtocolVersion? = null,
-    public var tls13: SupportedProtocolVersion? = null,
+internal class EnabledVersions private constructor(
+    private var tls12: SupportedProtocolVersion? = null,
+    private var tls13: SupportedProtocolVersion? = null,
 ) {
     public fun clone(): EnabledVersions = EnabledVersions(this.tls12, this.tls13)
 

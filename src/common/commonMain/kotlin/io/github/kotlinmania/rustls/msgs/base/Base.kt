@@ -4,6 +4,7 @@
 package io.github.kotlinmania.rustls.msgs.base
 
 import io.github.kotlinmania.rustls.InvalidMessage
+import io.github.kotlinmania.rustls.msgs.codec.ByteSlice
 import io.github.kotlinmania.rustls.msgs.codec.Codec
 import io.github.kotlinmania.rustls.msgs.codec.CodecReader
 import io.github.kotlinmania.rustls.msgs.codec.Reader
@@ -22,9 +23,21 @@ public sealed class Payload : Codec {
     public data class Borrowed(
         public val value: List<UByte>,
     ) : Payload()
-    public data class Owned(
-        public val value: List<UByte>,
-    ) : Payload()
+    public class Owned private constructor(
+        storage: ByteArray,
+    ) : Payload() {
+        internal val ownedBytes: ByteSlice = ByteSlice.from(storage)
+        public constructor(value: List<UByte>) : this(value.map { it.toByte() }.toByteArray())
+        public val value: List<UByte> get() = ownedBytes
+        public operator fun component1(): List<UByte> = value
+        public fun copy(value: List<UByte> = this.value): Owned = Owned(value)
+        public override fun equals(other: Any?): Boolean = other is Owned && value == other.value
+        public override fun hashCode(): Int = value.hashCode()
+        internal companion object {
+            /** Transfer owned primitive byte storage; the caller must not reuse it. */
+            internal fun fromOwnedBytes(bytes: ByteArray): Owned = Owned(bytes)
+        }
+    }
 
     public fun clone(): Payload =
         when (this) {
@@ -34,7 +47,7 @@ public sealed class Payload : Codec {
             }
             is Payload.Owned -> {
                 val (self01) = this
-                Payload.Owned(self01.toList())
+                Payload.Owned(self01)
             }
         }
 
@@ -56,7 +69,11 @@ public sealed class Payload : Codec {
             }
         }
 
-    public fun intoOwned(): Payload = Payload.Owned(this.intoVec())
+    public fun intoOwned(): Payload =
+        when (this) {
+            is Owned -> this
+            is Borrowed -> Owned(value)
+        }
 
     public fun intoVec(): List<UByte> =
         when (this) {
@@ -74,7 +91,7 @@ public sealed class Payload : Codec {
         hex(f, this.bytes())
     }
 
-    override fun toString(): String = StringBuilder().also { fmt(it) }.toString()
+    final override fun toString(): String = StringBuilder().also { fmt(it) }.toString()
 
     public companion object {
         public val codec: CodecReader<Payload> =
@@ -83,7 +100,7 @@ public sealed class Payload : Codec {
             }
         public fun read(r: Reader): Payload = Payload.Borrowed(r.rest())
 
-        public fun new(bytes: List<UByte>): Payload = Payload.Owned(bytes.toList())
+        public fun new(bytes: List<UByte>): Payload = Payload.Owned(bytes)
 
         public fun empty(): Payload = Payload.Borrowed(listOf())
     }
@@ -262,4 +279,58 @@ public data object NonEmpty : Cardinality {
 
 internal fun hex(f: StringBuilder, payload: Iterable<UByte>) {
     for (b in payload) f.append(b.toString(16).padStart(2, '0'))
+}
+
+/**
+ * Concrete nonempty specialization of the u16-length-prefixed payload.
+ *
+ * Keeps the cardinality invariant explicit at Swift-exported API boundaries.
+ * Storage, ownership, wire encoding and decoding follow [PayloadU16].
+ */
+public class NonEmptyPayloadU16 private constructor(
+    private val payload: PayloadU16<NonEmpty>,
+) : Codec {
+    internal val value: List<UByte> get() = payload.value
+    public fun clone(): NonEmptyPayloadU16 = NonEmptyPayloadU16(payload.clone())
+    public fun eq(other: NonEmptyPayloadU16): Boolean = payload.eq(other.payload)
+    public override fun equals(other: Any?): Boolean = other is NonEmptyPayloadU16 && eq(other)
+    public override fun hashCode(): Int = payload.hashCode()
+    public override fun encode(bytes: MutableList<UByte>) {
+        payload.encode(bytes)
+    }
+    public fun fmt(f: StringBuilder) {
+        payload.fmt(f)
+    }
+    public override fun toString(): String = payload.toString()
+    public companion object : CodecReader<NonEmptyPayloadU16> {
+        public fun new(bytes: List<UByte>): NonEmptyPayloadU16 = NonEmptyPayloadU16(PayloadU16.new(bytes, NonEmpty))
+        public override fun read(r: Reader): Result<NonEmptyPayloadU16> = PayloadU16.read(r, NonEmpty).map { NonEmptyPayloadU16(it) }
+    }
+}
+
+/**
+ * Concrete possibly empty specialization of the u16-length-prefixed payload.
+ *
+ * Keeps the cardinality invariant explicit at Swift-exported API boundaries.
+ * Storage, ownership, wire encoding and decoding follow [PayloadU16].
+ */
+public class MaybeEmptyPayloadU16 private constructor(
+    private val payload: PayloadU16<MaybeEmpty>,
+) : Codec {
+    internal val value: List<UByte> get() = payload.value
+    public fun clone(): MaybeEmptyPayloadU16 = MaybeEmptyPayloadU16(payload.clone())
+    public fun eq(other: MaybeEmptyPayloadU16): Boolean = payload.eq(other.payload)
+    public override fun equals(other: Any?): Boolean = other is MaybeEmptyPayloadU16 && eq(other)
+    public override fun hashCode(): Int = payload.hashCode()
+    public override fun encode(bytes: MutableList<UByte>) {
+        payload.encode(bytes)
+    }
+    public fun fmt(f: StringBuilder) {
+        payload.fmt(f)
+    }
+    public override fun toString(): String = payload.toString()
+    public companion object : CodecReader<MaybeEmptyPayloadU16> {
+        public fun new(bytes: List<UByte>): MaybeEmptyPayloadU16 = MaybeEmptyPayloadU16(PayloadU16.new(bytes, MaybeEmpty))
+        public override fun read(r: Reader): Result<MaybeEmptyPayloadU16> = PayloadU16.read(r, MaybeEmpty).map { MaybeEmptyPayloadU16(it) }
+    }
 }

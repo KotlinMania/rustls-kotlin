@@ -1,4 +1,6 @@
 // port-lint: source crypto/ring/hmac.rs
+@file:OptIn(ExperimentalUnsignedTypes::class)
+
 package io.github.kotlinmania.rustls.crypto.ring.hmac
 
 import io.github.kotlinmania.hmac.SimpleHmac
@@ -48,7 +50,7 @@ private class Key<D : Any>(
         context.update(first.bytes())
         for (data in middle) context.update(data.bytes())
         context.update(last.bytes())
-        return Tag.new(context.finalizeFixed())
+        return Tag.new(context.finalizeFixed().asUByteArray().asList())
     }
 
     override fun tagLen(): Int = key.outputSize

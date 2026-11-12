@@ -23,7 +23,7 @@ public interface TimeProvider {
 }
 
 /**
- * Default `TimeProvider` implementation that uses the system clock
+ * Default `TimeProvider` implementation that uses `std`
  */
 public class DefaultTimeProvider : TimeProvider {
     public override fun toString(): String = "DefaultTimeProvider"

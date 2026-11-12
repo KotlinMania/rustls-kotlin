@@ -67,7 +67,6 @@ public class Tag private constructor(
         /**
          * Maximum supported HMAC tag size: supports up to SHA512.
          */
-        public fun new(bytes: ByteArray): Tag = new(bytes.map { it.toUByte() })
 
         public const val MAX_LEN: Int = 64
     }

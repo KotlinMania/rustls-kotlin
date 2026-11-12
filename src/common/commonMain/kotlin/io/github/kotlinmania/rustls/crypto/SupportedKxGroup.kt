@@ -41,7 +41,14 @@ public interface SupportedKxGroup {
      */
     public fun startAndComplete(peerPubKey: List<UByte>): Result<CompletedKeyExchange> {
         val kx = this.start().getOrElse { return Result.failure(it) }
-        return Result.success(CompletedKeyExchange(group = kx.group(), pubKey = kx.pubKey().toList(), secret = kx.complete(peerPubKey).getOrElse { return Result.failure(it) }))
+        try {
+            val group = kx.group()
+            val pubKey = kx.pubKey().toList()
+            val secret = kx.complete(peerPubKey).getOrElse { return Result.failure(it) }
+            return Result.success(CompletedKeyExchange(group, pubKey, secret))
+        } finally {
+            kx.close()
+        }
     }
 
     /**

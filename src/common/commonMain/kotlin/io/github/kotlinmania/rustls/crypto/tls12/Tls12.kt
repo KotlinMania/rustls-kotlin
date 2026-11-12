@@ -12,17 +12,17 @@ import io.github.kotlinmania.rustls.versions.TLS12
  * Implements [Prf] using a [Hmac].
  */
 public class PrfUsingHmac(
-    private val hmac: Hmac,
+    public var value: Hmac,
 ) : Prf {
     public override fun forKeyExchange(output: ByteArray, kx: ActiveKeyExchange, peerPubKey: List<UByte>, label: List<UByte>, seed: List<UByte>): Result<Unit> {
         require(output.size == 48) { "TLS 1.2 master secret output must contain 48 bytes" }
         val secret = kx.completeForTlsVersion(peerPubKey, TLS12).getOrElse { return Result.failure(it) }
-        secret.use { prf(output, hmac.withKey(it.secretBytes()), label, seed) }
+        secret.use { prf(output, value.withKey(it.secretBytes()), label, seed) }
         return Result.success(Unit)
     }
 
     public override fun forSecret(output: ByteArray, secret: List<UByte>, label: List<UByte>, seed: List<UByte>) {
-        prf(output, hmac.withKey(secret), label, seed)
+        prf(output, this.value.withKey(secret), label, seed)
     }
 }
 
@@ -63,21 +63,22 @@ public interface Prf {
 internal fun prf(out: ByteArray, hmacKey: Key, label: List<UByte>, seed: List<UByte>) {
     // A(1)
     var currentA = hmacKey.sign(listOf(label, seed))
-    val chunkSize = hmacKey.tagLen()
-    require(chunkSize > 0) { "HMAC tag length must be positive" }
     try {
+        val chunkSize = hmacKey.tagLen()
+        require(chunkSize > 0) { "HMAC tag length must be positive" }
         var offset = 0
         while (offset < out.size) {
             // PHash[i] = HmacHash(secret, A(i) + seed)
             hmacKey.sign(listOf(currentA.asRef(), label, seed)).use { pTerm ->
                 val count = minOf(chunkSize, out.size - offset)
-                for (i in 0 until count) out[offset + i] = pTerm.asRef()[i].toByte()
+                val term = pTerm.asRef().subList(0, count)
+                for (i in 0 until count) out[offset + i] = term[i].toByte()
                 offset += count
+                // A(i+1) = HmacHash(secret, A(i))
+                val nextA = hmacKey.sign(listOf(currentA.asRef()))
+                currentA.close()
+                currentA = nextA
             }
-            // A(i+1) = HmacHash(secret, A(i))
-            val nextA = hmacKey.sign(listOf(currentA.asRef()))
-            currentA.close()
-            currentA = nextA
         }
     } finally {
         currentA.close()

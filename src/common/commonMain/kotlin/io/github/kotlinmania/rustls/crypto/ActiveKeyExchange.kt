@@ -9,7 +9,14 @@ import io.github.kotlinmania.rustls.versions.SupportedProtocolVersion
 /**
  * An in-progress key exchange originating from a [SupportedKxGroup].
  */
-public interface ActiveKeyExchange {
+public interface ActiveKeyExchange : AutoCloseable {
+    /**
+     * Release private key material and any owned component exchanges.
+     * Repeated calls must be safe. Completion implementations must release their
+     * owned state on both success and failure.
+     */
+    public override fun close()
+
     /**
      * Completes the key exchange, given the peer's public key.
      *
@@ -55,15 +62,19 @@ public interface ActiveKeyExchange {
      * This consumes and so terminates the [ActiveKeyExchange].
      */
     public fun completeForTlsVersion(peerPubKey: List<UByte>, tlsVersion: SupportedProtocolVersion): Result<SharedSecret> {
-        if (tlsVersion.version != ProtocolVersion.Tlsv12) {
-            return this.complete(peerPubKey)
+        try {
+            if (tlsVersion.version != ProtocolVersion.Tlsv12) {
+                return this.complete(peerPubKey)
+            }
+            val group = this.group()
+            val completeRes = this.complete(peerPubKey).getOrElse { return Result.failure(it) }
+            if (group.keyExchangeAlgorithm() == KeyExchangeAlgorithm.DHE) {
+                completeRes.stripLeadingZeros()
+            }
+            return Result.success(completeRes)
+        } finally {
+            close()
         }
-        val group = this.group()
-        val completeRes = this.complete(peerPubKey).getOrElse { return Result.failure(it) }
-        if (group.keyExchangeAlgorithm() == KeyExchangeAlgorithm.DHE) {
-            completeRes.stripLeadingZeros()
-        }
-        return Result.success(completeRes)
     }
 
     /**
@@ -143,7 +154,11 @@ public interface ActiveKeyExchange {
      * See the documentation on [ActiveKeyExchange.hybridComponent] for explanation.
      */
     public fun completeHybridComponent(peerPubKey: List<UByte>): Result<SharedSecret> {
-        error("only called if hybridComponent() is implemented")
+        try {
+            error("only called if hybridComponent() is implemented")
+        } finally {
+            close()
+        }
     }
 
     /**
