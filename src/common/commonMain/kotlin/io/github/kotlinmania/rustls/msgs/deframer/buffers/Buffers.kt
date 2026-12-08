@@ -1,67 +1,102 @@
 // port-lint: source msgs/deframer/buffers.rs
 package io.github.kotlinmania.rustls.msgs.deframer.buffers
 
-import io.github.kotlinmania.rustls.msgs.codec.BufferReader
-import io.github.kotlinmania.rustls.msgs.codec.ByteRange
-import io.github.kotlinmania.rustls.msgs.codec.ByteSlice
-import io.github.kotlinmania.rustls.msgs.codec.InvalidBufferedData
-import io.github.kotlinmania.rustls.msgs.codec.MutableByteSlice
-import io.github.kotlinmania.rustls.msgs.message.maxWireSize
+import io.github.kotlinmania.rustlang.core.clone.clone
+import io.github.kotlinmania.rustlang.core.cmp.min
+import io.github.kotlinmania.rustlang.core.error.Error
+import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
+import io.github.kotlinmania.rustlang.core.mem.TypeLayout
+import io.github.kotlinmania.rustlang.core.mem.take
+import io.github.kotlinmania.rustlang.core.num.saturatingSub
+import io.github.kotlinmania.rustlang.core.ops.range.Range
+import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
+import io.github.kotlinmania.rustlang.core.ptr.constptr.len
+import io.github.kotlinmania.rustlang.core.ptr.constptr.read
+import io.github.kotlinmania.rustlang.core.ptr.writeBytes
+import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.len
+import io.github.kotlinmania.rustls.msgs.deframer.handshake.MAX_HANDSHAKE_SIZE
+import io.github.kotlinmania.rustls.msgs.message.MAX_WIRE_SIZE
 
 /**
  * Conversion from a slice within a larger buffer into
  * a `Range` offset within.
  */
-internal class Locator private constructor(
-    private val bounds: ByteSlice,
+public open class Locator internal constructor(
+    boundsCtorArg: Range<ConstPtr>,
 ) {
-    internal fun locate(slice: ByteSlice): ByteRange {
-        check(fullyContains(slice))
-        val start = slice.offset - bounds.offset
-        return ByteRange(start, start + slice.size)
+    public var bounds: Range<ConstPtr> = boundsCtorArg
+        internal set
+
+    public open fun locate(slice: List<UByte>): IntRange {
+        val bounds = slice.asPtrRange()
+        check(this.fullyContains(slice))
+        val start = bounds.start.toInt() - this.bounds.start.toInt()
+        val len = bounds.end.toInt() - bounds.start.toInt()
+        return Range(start = start, end = start + len)
     }
-    internal fun fullyContains(slice: ByteSlice): Boolean =
-        slice.storage === bounds.storage && slice.offset >= bounds.offset && slice.offset + slice.size <= bounds.offset + bounds.size
-    internal companion object {
-        internal fun new(slice: ByteSlice): Locator = Locator(slice)
+
+    public open fun fullyContains(slice: List<UByte>): Boolean {
+        val bounds = slice.asPtrRange()
+        return bounds.start >= this.bounds.start && bounds.end <= this.bounds.end
+    }
+
+    public companion object {
+        public operator fun invoke(
+            bounds: Range<ConstPtr>,
+        ): Locator = Locator(
+            boundsCtorArg = bounds,
+        )
+
+        public fun new(slice: List<UByte>): Locator = Locator(bounds = slice.asPtrRange())
     }
 }
 
 /**
- * Conversion from a range offset to the original slice.
+ * Conversion from a `Range` offset to the original slice.
  */
-internal class Delocator private constructor(
-    private val slice: ByteSlice,
+public open class Delocator(
+    public var slice: List<UByte>,
 ) {
-    internal fun sliceFromRange(range: ByteRange): ByteSlice = slice.slice(range)
-    internal fun locator(): Locator = Locator.new(slice)
-    internal companion object {
-        internal fun new(slice: ByteSlice): Delocator = Delocator(slice)
+    public open fun sliceFromRange(range: IntRange): List<UByte> {
+        // safety: this unwrap is safe so long as `range` came from `locate()`
+        // for the same buffer
+        return this.slice.getOrNull(range.clone())!!
+    }
+
+    public open fun locator(): Locator = Locator.new(this.slice)
+
+    public companion object {
+        public fun new(slice: List<UByte>): Delocator = Delocator(slice = slice)
     }
 }
 
 /**
  * Reordering the underlying buffer based on ranges.
  */
-internal class Coalescer private constructor(
-    private val slice: MutableByteSlice,
+public open class Coalescer(
+    public var slice: MutableList<UByte>,
 ) {
-    internal fun copyWithin(from: ByteRange, to: ByteRange) {
-        check(from.size == to.size)
-        check(from.end <= slice.size && to.end <= slice.size)
-        slice.copyWithin(from, to.start)
+    public open fun copyWithin(from: IntRange, to: IntRange) {
+        check(from.len() == to.len())
+        check(this.slice.getOrNull(from.clone()) != null)
+        check(this.slice.getOrNull(to.clone()) != null)
+        this.slice.copyWithin(from, to.start)
     }
-    internal fun delocator(): Delocator = Delocator.new(slice)
-    internal companion object {
-        internal fun new(slice: MutableByteSlice): Coalescer = Coalescer(slice)
+
+    public open fun delocator(): Delocator = Delocator.new(this.slice)
+
+    public companion object {
+        public fun new(slice: MutableList<UByte>): Coalescer = Coalescer(slice = slice)
     }
 }
 
 /**
  * Accounting structure tracking progress in parsing a single buffer.
  */
-internal class BufferProgress private constructor(
-/**
+public open class BufferProgress(
+    /**
      * Prefix of the buffer that has been processed so far.
      *
      * `processed` may exceed `discard`, that means we have parsed
@@ -71,8 +106,8 @@ internal class BufferProgress private constructor(
      *
      * 0 <= processed <= len
      */
-    private var processed: Int,
-/**
+    public var processed: Int,
+    /**
      * Prefix of the buffer that can be removed.
      *
      * If `discard` exceeds `processed`, that means we are ignoring
@@ -80,135 +115,199 @@ internal class BufferProgress private constructor(
      *
      * 0 <= discard <= len
      */
-    private var discard: Int,
+    public var discard: Int,
 ) {
-    internal fun addDiscard(discard: Int) {
-        require(discard >= 0)
+    public open fun clone(): BufferProgress = BufferProgress(processed, discard)
+
+    public open fun addDiscard(discard: Int) {
         this.discard += discard
     }
-    internal fun addProcessed(processed: Int) {
-        require(processed >= 0)
+
+    public open fun addProcessed(processed: Int) {
         this.processed += processed
     }
-    internal fun takeDiscard(): Int {
-        // The caller is about to discard bytes from the front of the buffer.
-        // Adjust the processed prefix down by the same amount.
-        processed = (processed - discard).coerceAtLeast(0)
-        val taken = discard
-        discard = 0
-        return taken
+
+    public open fun takeDiscard(): Int {
+        // the caller is about to discard `discard` bytes
+        // from the front of the buffer.  adjust `processed`
+        // down by the same amount.
+        this.processed = this.processed.saturatingSub(this.discard)
+        return take(this.discard)
     }
-    internal fun processed(): Int = processed
-    internal fun clone(): BufferProgress = BufferProgress(processed, discard)
-    internal companion object {
-        internal fun new(processed: Int): BufferProgress {
-            require(processed >= 0)
-            return BufferProgress(processed, 0)
-        }
+
+    public open fun processed(): Int = this.processed
+
+    public companion object {
+        public fun typeLayout(): TypeLayout<BufferProgress> =
+            object : TypeLayout<BufferProgress> {
+                override val alignBytes: Long = 4L
+                override val sizeBytes: Long = 8L
+                override fun readNative(addr: Long): BufferProgress =
+                    BufferProgress(
+                        (PrimitiveLayouts.USIZE32).readNative(addr),
+                        (PrimitiveLayouts.USIZE32).readNative(addr + 4L),
+                    )
+                override fun writeNative(addr: Long, value: BufferProgress) {
+                    (PrimitiveLayouts.USIZE32).writeNative(addr, value.processed)
+                    (PrimitiveLayouts.USIZE32).writeNative(addr + 4L, value.discard)
+                }
+                override fun readBytes(buf: ByteArray, offset: Int): BufferProgress =
+                    BufferProgress(
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset),
+                        (PrimitiveLayouts.USIZE32).readBytes(buf, offset + 4),
+                    )
+                override fun writeBytes(buf: ByteArray, offset: Int, value: BufferProgress) {
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset, value.processed)
+                    (PrimitiveLayouts.USIZE32).writeBytes(buf, offset + 4, value.discard)
+                }
+            }
+
+        public fun new(processed: Int): BufferProgress = BufferProgress(processed = processed, discard = 0)
     }
 }
 
-internal class DeframerVecBuffer {
-/**
+public open class DeframerVecBuffer(
+    /**
      * Buffer of data read from the socket, in the process of being parsed into messages.
      *
      * For buffer size management, checkout out the [DeframerVecBuffer.prepareRead] method.
      */
-    private var buf: ByteArray = ByteArray(0)
-
-/**
+    public var buf: List<UByte>,
+    /**
      * What size prefix of `buf` is used.
      */
-    private var used: Int = 0
-
-/**
+    public var used: Int,
+) {
+    /**
      * Discard `taken` bytes from the start of our buffer.
      */
-    internal fun discard(taken: Int) {
-        require(taken >= 0)
-        if (taken < used) {
-            // Move the pending suffix over the discarded prefix.
-            buf.copyInto(buf, 0, taken, used)
-            used -= taken
-        } else if (taken >= used) {
-            used = 0
+    public open fun discard(taken: Int) {
+        if (taken < this.used) {
+            // Before:
+            // +----------+----------+----------+
+            // | taken    | pending  |xxxxxxxxxx|
+            // +----------+----------+----------+
+            // 0          ^ taken    ^ self.used
+            //
+            // After:
+            // +----------+----------+----------+
+            // | pending  |xxxxxxxxxxxxxxxxxxxxx|
+            // +----------+----------+----------+
+            // 0          ^ self.used
+            //
+            this.buf.copyWithin(taken until this.used, 0)
+            this.used -= taken
+        } else if (taken >= this.used) {
+            this.used = 0
         }
     }
-    internal fun filledMut(): MutableByteSlice = MutableByteSlice.from(buf).slice(0, used)
-    internal fun filled(): ByteSlice = ByteSlice.from(buf).slice(0, used)
 
-/**
+    public open fun filledMut(): MutableList<UByte> = ((this.buf).subList(0, this.used))
+
+    public open fun filled(): List<UByte> = ((this.buf).subList(0, this.used))
+
+    /**
      * Read some bytes from `rd`, and add them to the buffer.
      */
-    internal fun read(rd: BufferReader, inHandshake: Boolean): Result<Int> {
-        prepareRead(inHandshake).getOrElse { return Result.failure(it) }
-        // Try to do the largest reads possible. An out-of-range message length
-        // can result in a zero-length read, which looks like EOF to the next layer.
-        val destination = MutableByteSlice.from(buf).slice(used, buf.size)
-        val newBytes = rd.read(destination).getOrElse { return Result.failure(it) }
-        require(newBytes in 0..destination.size) { "reader returned an invalid byte count" }
-        used += newBytes
-        return Result.success(newBytes)
+    public open fun read(rd: Read<*>, inHandshake: Boolean): Result<Int, Error> {
+        when (val matchVal = this.prepareRead(inHandshake)) {
+            is Result.Err<*, *> -> {
+                val err = matchVal.errValue()
+                return Result.Err<Int, Error>(Error.new(ErrorKind.InvalidData, err))
+            }
+            else -> {}
+        }
+        // Try to do the largest reads possible. Note that if
+        // we get a message with a length field out of range here,
+        // we do a zero length read.  That looks like an EOF to
+        // the next layer up, which is fine.
+        val newBytes = when (val tryResult = rd.read(((this.buf).subList(this.used, (this.buf).size)))) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Int, Error>(tryResult.errValue()) }
+        this.used += newBytes
+        return Result.Ok<Int, Error>(newBytes)
     }
 
-/**
+    /**
      * Resize the internal `buf` if necessary for reading more bytes.
      */
-    private fun prepareRead(isJoiningHs: Boolean): Result<Unit> {
-        // TLS allows handshake messages up to 16MB. Restrict buffering to 64KB
-        // to limit denial of service; other messages use the wire-size limit.
-        val maxHandshakeSize = 0xffff
-        val readSize = 4096
-        // The first read can buffer a partial handshake. Subsequent reads may grow
-        // to the handshake limit until the flight has been consumed and discarded.
-        val allowMax = if (isJoiningHs) maxHandshakeSize else maxWireSize
-        if (used >= allowMax) return Result.failure(InvalidBufferedData("message buffer full"))
-        // Grow for a 4KB read where possible; shrink after a large handshake or
-        // when the peer has suspended sending and the buffer is empty.
-        val needCapacity = minOf(allowMax, used + readSize)
-        if (needCapacity > buf.size) {
-            buf = buf.copyOf(needCapacity)
-        } else if (used == 0 || buf.size > allowMax) {
-            buf = buf.copyOf(needCapacity)
+    public open fun prepareRead(isJoiningHs: Boolean): Result<Unit, String> {
+                /**
+         * TLS allows for handshake messages of up to 16MB.  We
+         * restrict that to 64KB to limit potential for denial-of-
+         * service.
+         */
+        val MAX_HANDSHAKE_SIZE: UInt = 0xffffu
+        val READ_SIZE: Int = 4096
+        // We allow a maximum of 64k of buffered data for handshake messages only. Enforce this
+        // by varying the maximum allowed buffer size here based on whether a prefix of a
+        // handshake payload is currently being buffered. Given that the first read of such a
+        // payload will only ever be 4k bytes, the next time we come around here we allow a
+        // larger buffer size. Once the large message and any following handshake messages in
+        // the same flight have been consumed, `pop()` will call `discard()` to reset `used`.
+        // At this point, the buffer resizing logic below should reduce the buffer size.
+        val allowMax =
+            when (isJoiningHs) {
+                true -> MAX_HANDSHAKE_SIZE
+                false -> MAX_WIRE_SIZE
+            }
+        if (this.used >= allowMax) {
+            return Result.Err<Unit, String>("message buffer full")
         }
-        return Result.success(Unit)
+        // If we can and need to increase the buffer size to allow a 4k read, do so. After
+        // dealing with a large handshake message (exceeding `OutboundOpaqueMessage.MAX_WIRE_SIZE`),
+        // make sure to reduce the buffer size again (large messages should be rare).
+        // Also, reduce the buffer size if there are neither full nor partial messages in it,
+        // which usually means that the other side suspended sending data.
+        val needCapacity = Ord.min(allowMax, this.used + READ_SIZE)
+        if (needCapacity > this.buf.size) {
+            this.buf.resize(needCapacity, 0)
+        } else if (this.used == 0 || this.buf.size > allowMax) {
+            this.buf.resize(needCapacity, 0)
+            this.buf.shrinkTo(needCapacity)
+        }
+        return Result.Ok<Unit, String>(Unit)
     }
 
-/**
+    /**
      * Append `bytes` to the end of this buffer.
      *
-     * Return a range saying where it went.
+     * Return a `Range` saying where it went.
      */
-    internal fun extend(bytes: List<UByte>): ByteRange {
+    public open fun extend(bytes: List<UByte>): IntRange {
         val len = bytes.size
-        val start = used
-        require(len <= Int.MAX_VALUE - start)
+        val start = this.used
         val end = start + len
-        if (buf.size < end) buf = buf.copyOf(end)
-        for (i in bytes.indices) buf[start + i] = bytes[i].toByte()
-        used += len
-        return ByteRange(start, end)
+        if (this.buf.size < end) {
+            this.buf.resize(end, 0)
+        }
+        run { val dstTmp0 = this.buf; val srcTmp0 = bytes; for (idxTmp0 in srcTmp0.indices) dstTmp0[(start) + idxTmp0] = srcTmp0[idxTmp0] }
+        this.used += len
+        return Range(start = start, end = end)
     }
+
+    public companion object
 }
 
 /**
  * A borrowed version of [DeframerVecBuffer] that tracks discard operations
  */
-internal class DeframerSliceBuffer private constructor(
-    private val buf: MutableByteSlice,
+public open class DeframerSliceBuffer(
+    // a fully initialized buffer that will be deframed
+    public var buf: MutableList<UByte>,
+    // number of bytes to discard from the front of `buf` at a later time
+    public var discard: Int,
 ) {
-    private var discard: Int = 0
-
-/**
+    /**
      * Tracks a pending discard operation of `numBytes`
      */
-    internal fun queueDiscard(numBytes: Int) {
-        require(numBytes >= 0)
-        discard += numBytes
+    public open fun queueDiscard(numBytes: Int) {
+        this.discard += numBytes
     }
-    internal fun pendingDiscard(): Int = discard
-    internal fun filledMut(): MutableByteSlice = buf.slice(discard, buf.size)
-    internal companion object {
-        internal fun new(buf: MutableByteSlice): DeframerSliceBuffer = DeframerSliceBuffer(buf)
+
+    public open fun pendingDiscard(): Int = this.discard
+
+    public open fun filledMut(): MutableList<UByte> = this.buf.subList(this.discard, this.buf.size)
+
+    public companion object {
+        public fun new(buf: MutableList<UByte>): DeframerSliceBuffer = DeframerSliceBuffer(buf = buf, discard = 0)
     }
 }

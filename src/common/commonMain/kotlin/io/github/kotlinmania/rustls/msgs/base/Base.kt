@@ -1,135 +1,93 @@
 // port-lint: source msgs/base.rs
-@file:OptIn(ExperimentalUnsignedTypes::class)
-
 package io.github.kotlinmania.rustls.msgs.base
 
-import io.github.kotlinmania.rustls.InvalidMessage
-import io.github.kotlinmania.rustls.msgs.codec.ByteSlice
+import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.len
+import io.github.kotlinmania.rustls.error.InvalidMessage
 import io.github.kotlinmania.rustls.msgs.codec.Codec
-import io.github.kotlinmania.rustls.msgs.codec.CodecReader
 import io.github.kotlinmania.rustls.msgs.codec.Reader
 import io.github.kotlinmania.rustls.msgs.codec.U24
-import io.github.kotlinmania.rustls.msgs.codec.codecUByte
-import io.github.kotlinmania.rustls.msgs.codec.codecUShort
-import io.github.kotlinmania.rustls.msgs.codec.encode
-import io.github.kotlinmania.rustlspkitypes.CertificateDer
-import io.github.kotlinmania.zeroize.Zeroize
-import io.github.kotlinmania.zeroize.zeroize
 
 /**
  * An externally length'd payload
  */
-public sealed class Payload : Codec {
-    public data class Borrowed(
-        public val value: List<UByte>,
-    ) : Payload()
-    public class Owned private constructor(
-        storage: ByteArray,
-    ) : Payload() {
-        internal val ownedBytes: ByteSlice = ByteSlice.from(storage)
-        public constructor(value: List<UByte>) : this(value.map { it.toByte() }.toByteArray())
-        public val value: List<UByte> get() = ownedBytes
-        public operator fun component1(): List<UByte> = value
-        public fun copy(value: List<UByte> = this.value): Owned = Owned(value)
-        public override fun equals(other: Any?): Boolean = other is Owned && value == other.value
-        public override fun hashCode(): Int = value.hashCode()
-        internal companion object {
-            /** Transfer owned primitive byte storage; the caller must not reuse it. */
-            internal fun fromOwnedBytes(bytes: ByteArray): Owned = Owned(bytes)
-        }
-    }
+public sealed class Payload : Codec<Payload> {
+    public data class Borrowed(public var value: List<UByte>) : Payload()
+    public data class Owned(public var value: List<UByte>) : Payload()
 
-    public fun clone(): Payload =
-        when (this) {
-            is Payload.Borrowed -> {
-                val (self0) = this
-                Payload.Borrowed(self0)
-            }
-            is Payload.Owned -> {
-                val (self01) = this
-                Payload.Owned(self01)
-            }
-        }
-
-    public fun eq(other: Payload): Boolean = this == other
+    public fun rustEquals(other: Payload): Boolean = this == other
 
     public override fun encode(bytes: MutableList<UByte>) {
         bytes.addAll(this.bytes())
     }
 
-    public fun bytes(): List<UByte> =
+    public open fun bytes(): List<UByte> =
         when (this) {
             is Borrowed -> {
-                val (bytes) = this
+                val (bytes) = this as Borrowed
                 bytes
             }
             is Owned -> {
-                val (bytes1) = this
+                val (bytes1) = this as Owned
                 bytes1
             }
         }
 
-    public fun intoOwned(): Payload =
-        when (this) {
-            is Owned -> this
-            is Borrowed -> Owned(value)
-        }
+    public open fun intoOwned(): Payload = Payload.Owned(this.intoVec())
 
-    public fun intoVec(): List<UByte> =
+    public open fun intoVec(): List<UByte> =
         when (this) {
             is Borrowed -> {
-                val (bytes) = this
-                bytes.toList()
+                val (bytes) = this as Borrowed
+                bytes.toMutableList()
             }
             is Owned -> {
-                val (bytes1) = this
+                val (bytes1) = this as Owned
                 bytes1
             }
         }
 
-    public fun fmt(f: StringBuilder) {
+    public open fun fmt(f: StringBuilder) {
         hex(f, this.bytes())
     }
 
-    final override fun toString(): String = StringBuilder().also { fmt(it) }.toString()
-
     public companion object {
-        public val codec: CodecReader<Payload> =
-            object : CodecReader<Payload> {
-                override fun read(r: Reader): Result<Payload> = Result.success(Payload.read(r))
-            }
-        public fun read(r: Reader): Payload = Payload.Borrowed(r.rest())
+        public fun read(r: Reader): Result<Payload, InvalidMessage> = Result.Ok<Payload, InvalidMessage>(Payload.read(r))
 
-        public fun new(bytes: List<UByte>): Payload = Payload.Owned(bytes)
+        public fun new(bytes: Any): Payload = Payload.Owned(bytes.into())
 
         public fun empty(): Payload = Payload.Borrowed(listOf())
     }
 }
 
 public fun CertificateDer.encode(bytes: MutableList<UByte>) {
-    val data = asRef()
-    U24(data.size.toUInt()).encode(bytes)
-    bytes.addAll(data.map { it.toUByte() })
+    U24(this.asRef().len().toUInt()).encode(bytes)
+    bytes.extend(this.asRef())
 }
 
-public fun codecCertificateDer(r: Reader): Result<CertificateDer> {
-    val len = (U24.read(r).getOrElse { return Result.failure(it) }.value).toInt()
-    var sub = r.sub(len).getOrElse { return Result.failure(it) }
+public fun codecReadCertificateDer(r: Reader): Result<CertificateDer, InvalidMessage> {
+    val len = (when (val tryResult = U24.read(r)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<CertificateDer, InvalidMessage>(tryResult.errValue()) }.first).toInt()
+    val sub = when (val tryResult = r.sub(len)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<CertificateDer, InvalidMessage>((tryResult.errValue() as InvalidMessage)); else -> error("Unexpected Result variant: $tryResult") }
     val body = sub.rest()
-    return Result.success(CertificateDer.from(body.map { it.toByte() }.toByteArray()))
+    return Result.Ok<CertificateDer, InvalidMessage>(CertificateDer.from(body))
 }
 
 /**
  * An arbitrary, unknown-content, u24-length-prefixed payload
  */
-internal data class PayloadU24(
-    internal val value: Payload,
-) : Codec {
-    public fun clone(): PayloadU24 = PayloadU24(this.value.clone())
+public open class PayloadU24(
+    public var value: Payload,
+) : Codec<PayloadU24> {
+    public var field0: Payload
+        get() = value
+        set(v) {
+            value = v
+        }
 
-    public fun eq(other: PayloadU24): Boolean = this.value == other.value
+    public open fun clone(): PayloadU24 = PayloadU24(value)
 
-    internal fun intoOwned(): PayloadU24 = PayloadU24(this.value.intoOwned())
+    public open fun intoOwned(): PayloadU24 = PayloadU24(this.value.intoOwned())
 
     public override fun encode(bytes: MutableList<UByte>) {
         val inner = this.value.bytes()
@@ -137,17 +95,15 @@ internal data class PayloadU24(
         bytes.addAll(inner)
     }
 
-    public fun fmt(f: StringBuilder) {
+    public open fun fmt(f: StringBuilder) {
         this.value.fmt(f)
     }
 
-    override fun toString(): String = StringBuilder().also { fmt(it) }.toString()
-
-    public companion object : CodecReader<PayloadU24> {
-        public override fun read(r: Reader): Result<PayloadU24> {
-            val len = (U24.read(r).getOrElse { return Result.failure(it) }.value).toInt()
-            var sub = r.sub(len).getOrElse { return Result.failure(it) }
-            return Result.success(PayloadU24(Payload.read(sub)))
+    public companion object {
+        public fun read(r: Reader): Result<PayloadU24, InvalidMessage> {
+            val len = (when (val tryResult = U24.read(r)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<PayloadU24, InvalidMessage>(tryResult.errValue()) }.first).toInt()
+            val sub = when (val tryResult = r.sub(len)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<PayloadU24, InvalidMessage>((tryResult.errValue() as InvalidMessage)); else -> error("Unexpected Result variant: $tryResult") }
+            return Result.Ok<PayloadU24, InvalidMessage>(PayloadU24(Payload.read(sub)))
         }
     }
 }
@@ -158,179 +114,115 @@ internal data class PayloadU24(
  * The `C` type parameter controls whether decoded values may
  * be empty.
  */
-public class PayloadU16<C : Cardinality> private constructor(
-    private var storage: UByteArray,
-    private val cardinality: C,
-) : Codec {
-    internal val value: List<UByte> get() = storage.asList()
-
-    public fun clone(): PayloadU16<C> = PayloadU16(storage.copyOf(), cardinality)
-
-    public fun eq(other: PayloadU16<C>): Boolean = storage.contentEquals(other.storage)
-    override fun equals(other: Any?): Boolean = other is PayloadU16<*> && storage.contentEquals(other.storage)
-    override fun hashCode(): Int = storage.contentHashCode()
+public open class PayloadU16<C : Cardinality>(
+    public var field0: List<UByte>,
+    public var field1: Unit,
+) : Codec<PayloadU16<C>> {
+    public open fun clone(): PayloadU16<C> = PayloadU16(field0, field1)
 
     public override fun encode(bytes: MutableList<UByte>) {
-        check(storage.size >= cardinality.min)
-        storage.size.toUShort().encode(bytes)
-        bytes.addAll(storage.asList())
+        check(this.field0.size >= C.MIN)
+        (this.field0.size.toUShort()).encode(bytes)
+        bytes.addAll(this.field0)
     }
 
-    public fun fmt(f: StringBuilder) {
-        hex(f, storage.asList())
+    public open fun fmt(f: StringBuilder) {
+        hex(f, this.field0)
     }
-    override fun toString(): String = StringBuilder().also { fmt(it) }.toString()
 
-    public companion object : CodecReader<PayloadU16<MaybeEmpty>> {
-        public fun <C : Cardinality> new(bytes: List<UByte>, cardinality: C): PayloadU16<C> {
-            require(cardinality.min >= 0)
-            check(bytes.size >= cardinality.min)
-            return PayloadU16(bytes.toUByteArray(), cardinality)
+    public companion object {
+        public fun <C : Cardinality> new(bytes: List<UByte>): PayloadU16<C> {
+            check(bytes.size >= C.MIN)
+            return PayloadU16(bytes, Unit)
         }
 
-        public fun new(bytes: List<UByte>): PayloadU16<MaybeEmpty> = new(bytes, MaybeEmpty)
-
-        internal fun empty(): PayloadU16<MaybeEmpty> = new(emptyList(), MaybeEmpty)
-
-        public fun <C : Cardinality> read(r: Reader, cardinality: C): Result<PayloadU16<C>> {
-            require(cardinality.min >= 0)
-            val len = codecUShort(r).getOrElse { return Result.failure(it) }.toInt()
-            if (len < cardinality.min) return Result.failure(InvalidMessage.IllegalEmptyValue)
-            val sub = r.sub(len).getOrElse { return Result.failure(it) }
-            return Result.success(PayloadU16(sub.rest().toUByteArray(), cardinality))
+        public fun <C : Cardinality> read(r: Reader): Result<PayloadU16<C>, InvalidMessage> {
+            val len = (when (val tryResult = UShort.read(r)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<PayloadU16<C>, InvalidMessage>(tryResult.errValue()) }).toInt()
+            if (len < C.MIN) {
+                return Result.Err<PayloadU16<C>, InvalidMessage>(InvalidMessage.IllegalEmptyValue)
+            }
+            val sub = when (val tryResult = r.sub(len)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<PayloadU16<C>, InvalidMessage>((tryResult.errValue() as InvalidMessage)); else -> error("Unexpected Result variant: $tryResult") }
+            val body = sub.rest().toVec()
+            return Result.Ok<PayloadU16<C>, InvalidMessage>(PayloadU16(body, Unit))
         }
-
-        public override fun read(r: Reader): Result<PayloadU16<MaybeEmpty>> = read(r, MaybeEmpty)
     }
 }
+
+public fun PayloadU16.Companion.empty(): PayloadU16<MaybeEmpty> = PayloadU16.new(mutableListOf())
 
 /**
  * An arbitrary, unknown-content, u8-length-prefixed payload
  *
  * `C` controls the minimum length accepted when decoding.
  */
-internal class PayloadU8<C : Cardinality> private constructor(
-    private var storage: UByteArray,
-    private val cardinality: C,
-) : Codec,
-    Zeroize {
-    internal val value: List<UByte> get() = storage.asList()
-
-    public fun clone(): PayloadU8<C> = PayloadU8(storage.copyOf(), cardinality)
-
-    public fun eq(other: PayloadU8<C>): Boolean = storage.contentEquals(other.storage)
-    override fun equals(other: Any?): Boolean = other is PayloadU8<*> && storage.contentEquals(other.storage)
-    override fun hashCode(): Int = storage.contentHashCode()
+public open class PayloadU8<C : Cardinality>(
+    public var field0: List<UByte>,
+    public var field1: Unit,
+) : Codec<PayloadU8<C>>, Zeroize {
+    public open fun clone(): PayloadU8<C> = PayloadU8(field0, field1)
 
     public override fun encode(bytes: MutableList<UByte>) {
-        check(storage.size >= cardinality.min)
-        storage.size.toUByte().encode(bytes)
-        bytes.addAll(storage.asList())
-    }
-    public override fun zeroize() {
-        storage.zeroize()
-        storage = ubyteArrayOf()
+        check(this.field0.size >= C.MIN)
+        (this.field0.size.toUByte()).encode(bytes)
+        bytes.addAll(this.field0)
     }
 
-    public fun fmt(f: StringBuilder) {
-        hex(f, storage.asList())
+    public open fun zeroize() {
+        this.field0.zeroize()
     }
-    override fun toString(): String = StringBuilder().also { fmt(it) }.toString()
 
-    public companion object : CodecReader<PayloadU8<MaybeEmpty>> {
-        internal fun encodeSlice(slice: List<UByte>, bytes: MutableList<UByte>) {
-            slice.size.toUByte().encode(bytes)
+    public open fun fmt(f: StringBuilder) {
+        hex(f, this.field0)
+    }
+
+    public companion object {
+        public fun <C : Cardinality> encodeSlice(slice: List<UByte>, bytes: MutableList<UByte>) {
+            (slice.size.toUByte()).encode(bytes)
             bytes.addAll(slice)
         }
 
-        public fun <C : Cardinality> new(bytes: List<UByte>, cardinality: C): PayloadU8<C> {
-            require(cardinality.min >= 0)
-            check(bytes.size >= cardinality.min)
-            return PayloadU8(bytes.toUByteArray(), cardinality)
+        public fun <C : Cardinality> new(bytes: List<UByte>): PayloadU8<C> {
+            check(bytes.size >= C.MIN)
+            return PayloadU8(bytes, Unit)
         }
 
-        public fun new(bytes: List<UByte>): PayloadU8<MaybeEmpty> = new(bytes, MaybeEmpty)
-
-        internal fun empty(): PayloadU8<MaybeEmpty> = new(emptyList(), MaybeEmpty)
-
-        public fun <C : Cardinality> read(r: Reader, cardinality: C): Result<PayloadU8<C>> {
-            require(cardinality.min >= 0)
-            val len = codecUByte(r).getOrElse { return Result.failure(it) }.toInt()
-            if (len < cardinality.min) return Result.failure(InvalidMessage.IllegalEmptyValue)
-            val sub = r.sub(len).getOrElse { return Result.failure(it) }
-            return Result.success(PayloadU8(sub.rest().toUByteArray(), cardinality))
+        public fun <C : Cardinality> read(r: Reader): Result<PayloadU8<C>, InvalidMessage> {
+            val len = (when (val tryResult = UByte.read(r)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<PayloadU8<C>, InvalidMessage>(tryResult.errValue()) }).toInt()
+            if (len < C.MIN) {
+                return Result.Err<PayloadU8<C>, InvalidMessage>(InvalidMessage.IllegalEmptyValue)
+            }
+            val sub = when (val tryResult = r.sub(len)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<PayloadU8<C>, InvalidMessage>((tryResult.errValue() as InvalidMessage)); else -> error("Unexpected Result variant: $tryResult") }
+            val body = sub.rest().toVec()
+            return Result.Ok<PayloadU8<C>, InvalidMessage>(PayloadU8(body, Unit))
         }
-
-        public override fun read(r: Reader): Result<PayloadU8<MaybeEmpty>> = read(r, MaybeEmpty)
     }
 }
+
+public fun PayloadU8.Companion.empty(): PayloadU8<MaybeEmpty> = PayloadU8(mutableListOf(), Unit)
 
 public interface Cardinality {
-    public val min: Int
+    public val MIN: Int
 }
 
-public data object MaybeEmpty : Cardinality {
-    override val min: Int = 0
-}
+public open class MaybeEmpty : Cardinality {
+    public open fun clone(): MaybeEmpty = MaybeEmpty()
 
-public data object NonEmpty : Cardinality {
-    override val min: Int = 1
-}
-
-internal fun hex(f: StringBuilder, payload: Iterable<UByte>) {
-    for (b in payload) f.append(b.toString(16).padStart(2, '0'))
-}
-
-/**
- * Concrete nonempty specialization of the u16-length-prefixed payload.
- *
- * Keeps the cardinality invariant explicit at Swift-exported API boundaries.
- * Storage, ownership, wire encoding and decoding follow [PayloadU16].
- */
-public class NonEmptyPayloadU16 private constructor(
-    private val payload: PayloadU16<NonEmpty>,
-) : Codec {
-    internal val value: List<UByte> get() = payload.value
-    public fun clone(): NonEmptyPayloadU16 = NonEmptyPayloadU16(payload.clone())
-    public fun eq(other: NonEmptyPayloadU16): Boolean = payload.eq(other.payload)
-    public override fun equals(other: Any?): Boolean = other is NonEmptyPayloadU16 && eq(other)
-    public override fun hashCode(): Int = payload.hashCode()
-    public override fun encode(bytes: MutableList<UByte>) {
-        payload.encode(bytes)
-    }
-    public fun fmt(f: StringBuilder) {
-        payload.fmt(f)
-    }
-    public override fun toString(): String = payload.toString()
-    public companion object : CodecReader<NonEmptyPayloadU16> {
-        public fun new(bytes: List<UByte>): NonEmptyPayloadU16 = NonEmptyPayloadU16(PayloadU16.new(bytes, NonEmpty))
-        public override fun read(r: Reader): Result<NonEmptyPayloadU16> = PayloadU16.read(r, NonEmpty).map { NonEmptyPayloadU16(it) }
+    public companion object {
+        public val MIN: Int = 0
     }
 }
 
-/**
- * Concrete possibly empty specialization of the u16-length-prefixed payload.
- *
- * Keeps the cardinality invariant explicit at Swift-exported API boundaries.
- * Storage, ownership, wire encoding and decoding follow [PayloadU16].
- */
-public class MaybeEmptyPayloadU16 private constructor(
-    private val payload: PayloadU16<MaybeEmpty>,
-) : Codec {
-    internal val value: List<UByte> get() = payload.value
-    public fun clone(): MaybeEmptyPayloadU16 = MaybeEmptyPayloadU16(payload.clone())
-    public fun eq(other: MaybeEmptyPayloadU16): Boolean = payload.eq(other.payload)
-    public override fun equals(other: Any?): Boolean = other is MaybeEmptyPayloadU16 && eq(other)
-    public override fun hashCode(): Int = payload.hashCode()
-    public override fun encode(bytes: MutableList<UByte>) {
-        payload.encode(bytes)
+public open class NonEmpty : Cardinality {
+    public open fun clone(): NonEmpty = NonEmpty()
+
+    public companion object {
+        public val MIN: Int = 1
     }
-    public fun fmt(f: StringBuilder) {
-        payload.fmt(f)
-    }
-    public override fun toString(): String = payload.toString()
-    public companion object : CodecReader<MaybeEmptyPayloadU16> {
-        public fun new(bytes: List<UByte>): MaybeEmptyPayloadU16 = MaybeEmptyPayloadU16(PayloadU16.new(bytes, MaybeEmpty))
-        public override fun read(r: Reader): Result<MaybeEmptyPayloadU16> = PayloadU16.read(r, MaybeEmpty).map { MaybeEmptyPayloadU16(it) }
+}
+
+// Format an iterator of u8 into a hex string
+public fun hex(f: StringBuilder, payload: Any) {
+    for (b in payload) {
+        f.append("$b")
     }
 }

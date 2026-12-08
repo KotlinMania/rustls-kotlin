@@ -16,37 +16,128 @@ For every Rust crate this repo owns (under `tmp/`), this file lists every **cros
 
 | package | module | inbound use sites | distinct caller crates | distinct caller repos | codex sites |
 |---|---|---:|---:|---:|---:|
-| `rustls` | `rustls` | 27 | 6 | 6 | 2 |
+| `rustls` | `rustls` | 71 | 8 | 8 | 2 |
 
 ## `rustls`
 
-### Inbound symbols (19 distinct, 27 total `use` sites)
+### Inbound symbols (32 distinct, 71 total `use` sites)
 
 Sorted by codex demand, then total demand. The first symbols are the priority queue for porting `rustls`.
 
-#### `rustls::RootCertStore` — 5 site(s) (1 codex, 4 other, 5 caller crates)
+#### `rustls::ClientConfig` — 9 site(s) (1 codex, 8 other, 5 caller crates)
+
+- ✅ `codex-kotlin/codex-client` `src/custom_ca.rs:51` — `use rustls::ClientConfig`
+- `axum-server-kotlin/axum-server` `src/tls_rustls/mod.rs:399` — `use rustls::ClientConfig`
+- `tokio-rustls-kotlin/tokio-rustls` `src/client.rs:14` — `use rustls::ClientConfig`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/badssl.rs:6` — `use rustls::ClientConfig`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/early-data.rs:9` — `use rustls::ClientConfig`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/test.rs:16` — `use rustls::ClientConfig`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/utils.rs:9` — `use rustls::ClientConfig`
+- `tokio-tungstenite-kotlin/tokio-tungstenite` `src/tls.rs:67` — `pub_use rustls::ClientConfig`
+- `tungstenite-kotlin/tungstenite` `src/tls.rs:73` — `use rustls::ClientConfig`
+
+#### `rustls::RootCertStore` — 7 site(s) (1 codex, 6 other, 6 caller crates)
 
 - ✅ `codex-kotlin/codex-client` `src/custom_ca.rs:52` — `use rustls::RootCertStore`
 - `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::RootCertStore`
 - `runfiles-kotlin/pkg_b` `src/lib.rs:1` — `use rustls::RootCertStore`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/test.rs:16` — `use rustls::RootCertStore`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/utils.rs:9` — `use rustls::RootCertStore`
 - `tokio-tungstenite-kotlin/tokio-tungstenite` `src/tls.rs:68` — `use rustls::RootCertStore`
 - `tungstenite-kotlin/tungstenite` `src/tls.rs:73` — `use rustls::RootCertStore`
 
-#### `rustls::ClientConfig` — 3 site(s) (1 codex, 2 other, 3 caller crates)
+#### `rustls::pki_types::ServerName` — 5 site(s) (0 codex, 5 other, 1 caller crates)
 
-- ✅ `codex-kotlin/codex-client` `src/custom_ca.rs:51` — `use rustls::ClientConfig`
-- `tokio-tungstenite-kotlin/tokio-tungstenite` `src/tls.rs:67` — `pub_use rustls::ClientConfig`
-- `tungstenite-kotlin/tungstenite` `src/tls.rs:73` — `use rustls::ClientConfig`
+- `tokio-rustls-kotlin/tokio-rustls` `src/client.rs:12` — `use rustls::pki_types::ServerName`
+- `tokio-rustls-kotlin/tokio-rustls` `src/common/test_stream.rs:10` — `use rustls::pki_types::ServerName`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/badssl.rs:8` — `use rustls::pki_types::ServerName`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/early-data.rs:7` — `use rustls::pki_types::ServerName`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/test.rs:15` — `use rustls::pki_types::ServerName`
+
+#### `rustls::ServerConfig` — 4 site(s) (0 codex, 4 other, 2 caller crates)
+
+- `axum-server-kotlin/axum-server` `src/tls_rustls/mod.rs:37` — `use rustls::ServerConfig`
+- `tokio-rustls-kotlin/tokio-rustls` `src/server.rs:12` — `use rustls::ServerConfig`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/test.rs:16` — `use rustls::ServerConfig`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/utils.rs:9` — `use rustls::ServerConfig`
+
+#### `rustls::ClientConnection` — 3 site(s) (0 codex, 3 other, 2 caller crates)
+
+- `tokio-rustls-kotlin/tokio-rustls` `src/client.rs:14` — `use rustls::ClientConnection`
+- `tokio-rustls-kotlin/tokio-rustls` `src/common/test_stream.rs:11` — `use rustls::ClientConnection`
+- `tungstenite-kotlin/tungstenite` `src/tls.rs:73` — `use rustls::ClientConnection`
+
+#### `rustls::ServerConnection` — 3 site(s) (0 codex, 3 other, 1 caller crates)
+
+- `tokio-rustls-kotlin/tokio-rustls` `src/common/test_stream.rs:11` — `use rustls::ServerConnection`
+- `tokio-rustls-kotlin/tokio-rustls` `src/server.rs:12` — `use rustls::ServerConnection`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/early-data.rs:9` — `use rustls::ServerConnection`
+
+#### `rustls::client::danger::ServerCertVerifier` — 3 site(s) (0 codex, 3 other, 3 caller crates)
+
+- `axum-server-kotlin/axum-server` `src/tls_rustls/mod.rs:398` — `use rustls::client::danger::ServerCertVerifier`
+- `rama-tls-rustls-kotlin/rama-tls-rustls` `src/client/connector_data.rs:10` — `use rustls::client::danger::ServerCertVerifier`
+- `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::client::danger::ServerCertVerifier`
+
+#### `rustls` — 2 site(s) (0 codex, 2 other, 1 caller crates)
+
+- `tokio-rustls-kotlin/tokio-rustls` `src/lib.rs:48` — `pub_use rustls`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/early-data.rs:9` — `use rustls`
+
+#### `rustls::ConnectionCommon` — 2 site(s) (0 codex, 2 other, 1 caller crates)
+
+- `tokio-rustls-kotlin/tokio-rustls` `src/common/handshake.rs:8` — `use rustls::ConnectionCommon`
+- `tokio-rustls-kotlin/tokio-rustls` `src/common/mod.rs:5` — `use rustls::ConnectionCommon`
+
+#### `rustls::DigitallySignedStruct` — 2 site(s) (0 codex, 2 other, 2 caller crates)
+
+- `axum-server-kotlin/axum-server` `src/tls_rustls/mod.rs:399` — `use rustls::DigitallySignedStruct`
+- `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::DigitallySignedStruct`
+
+#### `rustls::Error` — 2 site(s) (0 codex, 2 other, 2 caller crates)
+
+- `axum-server-kotlin/axum-server` `src/tls_rustls/mod.rs:399` — `use rustls::Error`
+- `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::Error as TLSError`
+
+#### `rustls::SideData` — 2 site(s) (0 codex, 2 other, 1 caller crates)
+
+- `tokio-rustls-kotlin/tokio-rustls` `src/common/handshake.rs:8` — `use rustls::SideData`
+- `tokio-rustls-kotlin/tokio-rustls` `src/common/mod.rs:5` — `use rustls::SideData`
+
+#### `rustls::SignatureScheme` — 2 site(s) (0 codex, 2 other, 2 caller crates)
+
+- `axum-server-kotlin/axum-server` `src/tls_rustls/mod.rs:399` — `use rustls::SignatureScheme`
+- `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::SignatureScheme`
 
 #### `rustls::StreamOwned` — 2 site(s) (0 codex, 2 other, 1 caller crates)
 
 - `tungstenite-kotlin/tungstenite` `src/stream.rs:19` — `use rustls::StreamOwned`
 - `tungstenite-kotlin/tungstenite` `src/tls.rs:73` — `use rustls::StreamOwned`
 
-#### `rustls::client::danger::ServerCertVerifier` — 2 site(s) (0 codex, 2 other, 2 caller crates)
+#### `rustls::client::danger::HandshakeSignatureValid` — 2 site(s) (0 codex, 2 other, 2 caller crates)
 
-- `rama-tls-rustls-kotlin/rama-tls-rustls` `src/client/connector_data.rs:10` — `use rustls::client::danger::ServerCertVerifier`
-- `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::client::danger::ServerCertVerifier`
+- `axum-server-kotlin/axum-server` `src/tls_rustls/mod.rs:398` — `use rustls::client::danger::HandshakeSignatureValid`
+- `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::client::danger::HandshakeSignatureValid`
+
+#### `rustls::client::danger::ServerCertVerified` — 2 site(s) (0 codex, 2 other, 2 caller crates)
+
+- `axum-server-kotlin/axum-server` `src/tls_rustls/mod.rs:398` — `use rustls::client::danger::ServerCertVerified`
+- `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::client::danger::ServerCertVerified`
+
+#### `rustls::pki_types::CertificateDer` — 2 site(s) (0 codex, 2 other, 1 caller crates)
+
+- `tokio-rustls-kotlin/tokio-rustls` `tests/test.rs:15` — `use rustls::pki_types::CertificateDer`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/utils.rs:8` — `use rustls::pki_types::CertificateDer`
+
+#### `rustls::pki_types::PrivateKeyDer` — 2 site(s) (0 codex, 2 other, 1 caller crates)
+
+- `tokio-rustls-kotlin/tokio-rustls` `tests/test.rs:15` — `use rustls::pki_types::PrivateKeyDer`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/utils.rs:8` — `use rustls::pki_types::PrivateKeyDer`
+
+#### `rustls::server::AcceptedAlert` — 2 site(s) (0 codex, 2 other, 1 caller crates)
+
+- `tokio-rustls-kotlin/tokio-rustls` `src/common/handshake.rs:6` — `use rustls::server::AcceptedAlert`
+- `tokio-rustls-kotlin/tokio-rustls` `src/server.rs:10` — `use rustls::server::AcceptedAlert`
 
 #### `rustls::*` — 1 site(s) (0 codex, 1 other, 1 caller crates)
 
@@ -60,21 +151,17 @@ Sorted by codex demand, then total demand. The first symbols are the priority qu
 
 - `runfiles-kotlin/pkg_b` `src/lib.rs:1` — `use rustls::Certificate`
 
-#### `rustls::ClientConnection` — 1 site(s) (0 codex, 1 other, 1 caller crates)
+#### `rustls::CommonState` — 1 site(s) (0 codex, 1 other, 1 caller crates)
 
-- `tungstenite-kotlin/tungstenite` `src/tls.rs:73` — `use rustls::ClientConnection`
+- `tokio-rustls-kotlin/tokio-rustls` `src/lib.rs:50` — `use rustls::CommonState`
 
-#### `rustls::DigitallySignedStruct` — 1 site(s) (0 codex, 1 other, 1 caller crates)
+#### `rustls::Connection` — 1 site(s) (0 codex, 1 other, 1 caller crates)
 
-- `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::DigitallySignedStruct`
+- `tokio-rustls-kotlin/tokio-rustls` `src/common/test_stream.rs:11` — `use rustls::Connection`
 
-#### `rustls::Error` — 1 site(s) (0 codex, 1 other, 1 caller crates)
+#### `rustls::Stream` — 1 site(s) (0 codex, 1 other, 1 caller crates)
 
-- `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::Error as TLSError`
-
-#### `rustls::SignatureScheme` — 1 site(s) (0 codex, 1 other, 1 caller crates)
-
-- `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::SignatureScheme`
+- `tokio-rustls-kotlin/tokio-rustls` `tests/early-data.rs:9` — `use rustls::Stream`
 
 #### `rustls::client::*` — 1 site(s) (0 codex, 1 other, 1 caller crates)
 
@@ -84,14 +171,6 @@ Sorted by codex demand, then total demand. The first symbols are the priority qu
 
 - `runfiles-kotlin/pkg_b` `src/lib.rs:1` — `use rustls::client::ClientConfig`
 
-#### `rustls::client::danger::HandshakeSignatureValid` — 1 site(s) (0 codex, 1 other, 1 caller crates)
-
-- `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::client::danger::HandshakeSignatureValid`
-
-#### `rustls::client::danger::ServerCertVerified` — 1 site(s) (0 codex, 1 other, 1 caller crates)
-
-- `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::client::danger::ServerCertVerified`
-
 #### `rustls::crypto::WebPkiSupportedAlgorithms` — 1 site(s) (0 codex, 1 other, 1 caller crates)
 
 - `reqwest-kotlin/reqwest` `src/tls.rs:48` — `use rustls::crypto::WebPkiSupportedAlgorithms`
@@ -99,6 +178,10 @@ Sorted by codex demand, then total demand. The first symbols are the priority qu
 #### `rustls::pki_types` — 1 site(s) (0 codex, 1 other, 1 caller crates)
 
 - `rama-tls-rustls-kotlin/rama-tls-rustls` `src/type_conversion.rs:11` — `use rustls::pki_types`
+
+#### `rustls::pki_types::pem::PemObject` — 1 site(s) (0 codex, 1 other, 1 caller crates)
+
+- `tokio-rustls-kotlin/tokio-rustls` `tests/utils.rs:6` — `use rustls::pki_types::pem::PemObject`
 
 #### `rustls::server::*` — 1 site(s) (0 codex, 1 other, 1 caller crates)
 

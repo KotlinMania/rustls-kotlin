@@ -1,18 +1,17 @@
 // port-lint: source conn/kernel.rs
 package io.github.kotlinmania.rustls.conn.kernel
 
-import io.github.kotlinmania.rustls.Error
-import io.github.kotlinmania.rustls.InvalidMessage
+import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustls.client.clientconn.ClientConnectionData
 import io.github.kotlinmania.rustls.commonstate.CommonState
 import io.github.kotlinmania.rustls.commonstate.Protocol
-import io.github.kotlinmania.rustls.commonstate.Side
 import io.github.kotlinmania.rustls.enums.ProtocolVersion
+import io.github.kotlinmania.rustls.error.Error
 import io.github.kotlinmania.rustls.msgs.handshake.CertificateChain
 import io.github.kotlinmania.rustls.msgs.handshake.NewSessionTicketPayloadTls13
 import io.github.kotlinmania.rustls.quic.Quic
 import io.github.kotlinmania.rustls.suites.ConnectionTrafficSecrets
 import io.github.kotlinmania.rustls.suites.SupportedCipherSuite
-import io.github.kotlinmania.rustls.suites.TrafficSecretsWithSequence
 
 // Kernel connection API.
 //
@@ -71,31 +70,24 @@ import io.github.kotlinmania.rustls.suites.TrafficSecretsWithSequence
  *
  * See the [kernel] module docs for more details.
  */
-public sealed class KernelConnection private constructor(
-    private val ownedState: KernelState,
-    internal val peerCertificates: CertificateChain?,
-    internal val quic: Quic,
-    private val negotiatedVersion: ProtocolVersion,
-    internal val protocol: Protocol,
-    private val suite: SupportedCipherSuite,
-) : AutoCloseable {
+public open class KernelConnection<Data>(
+    public var state: KernelState,
+    public var peerCertificates: CertificateChain?,
+    public var quic: Quic,
+    public var negotiatedVersion: ProtocolVersion,
+    public var protocol: Protocol,
+    public var suite: SupportedCipherSuite,
+    public var data: Unit,
+) {
     /**
      * Retrieves the ciphersuite agreed with the peer.
      */
-
-    public fun negotiatedCipherSuite(): SupportedCipherSuite {
-        ensureOpen()
-        return suite.clone()
-    }
+    public open fun negotiatedCipherSuite(): SupportedCipherSuite = this.suite
 
     /**
      * Retrieves the protocol version agreed with the peer.
      */
-
-    public fun protocolVersion(): ProtocolVersion {
-        ensureOpen()
-        return negotiatedVersion
-    }
+    public open fun protocolVersion(): ProtocolVersion = this.negotiatedVersion
 
     /**
      * Update the traffic secret used for encrypting messages sent to the peer.
@@ -110,10 +102,9 @@ public sealed class KernelConnection private constructor(
      * connection. Attempting to do so on a non-TLS 1.3 connection will result
      * in an error.
      */
-
-    public fun updateTxSecret(): Result<TrafficSecretsWithSequence> {
-        ensureOpen()
-        return ownedState.updateSecrets(Direction.Transmit).map { TrafficSecretsWithSequence(0uL, it) }
+    public open fun updateTxSecret(): Result<Pair<ULong, ConnectionTrafficSecrets>, Error> {
+        // The sequence number always starts at 0 after a key update.
+        return this.state.updateSecrets(Direction.Transmit).map({ secret -> Pair(0, secret) })
     }
 
     /**
@@ -129,144 +120,147 @@ public sealed class KernelConnection private constructor(
      * connection. Attempting to do so on a non-TLS 1.3 connection will result
      * in an error.
      */
-
-    public fun updateRxSecret(): Result<TrafficSecretsWithSequence> {
-        ensureOpen()
-        return ownedState.updateSecrets(Direction.Receive).map { TrafficSecretsWithSequence(0uL, it) }
-    }
-
-    internal fun handleClientTicket(payload: List<UByte>): Result<Unit> {
-        ensureOpen()
-        if (protocolVersion() != ProtocolVersion.Tlsv13) return Result.failure(Error.General("TLS 1.2 session tickets may not be sent once the handshake has completed"))
-        val ticket = NewSessionTicketPayloadTls13.readBytes(payload).getOrElse { return Result.failure(if (it is InvalidMessage) Error.InvalidMessage(it) else it) }
-        return ownedState.handleNewSessionTicket(KernelContext(peerCertificates, protocol, quic), ticket)
+    public open fun updateRxSecret(): Result<Pair<ULong, ConnectionTrafficSecrets>, Error> {
+        // The sequence number always starts at 0 after a key update.
+        return this.state.updateSecrets(Direction.Receive).map({ secret -> Pair(0, secret) })
     }
 
     public companion object {
-        internal fun new(state: KernelState, common: CommonState): Result<KernelConnection> {
-            var result: KernelConnection? = null
-            var detachedQuic: Quic? = null
-            var transferred = false
-            try {
-                val version = common.negotiatedVersion ?: return Result.failure(Error.HandshakeNotComplete)
-                val suite = common.suite ?: return Result.failure(Error.HandshakeNotComplete)
-                val quic = common.takeQuic()
-                detachedQuic = quic
-                result = if (common.side == Side.Client) Client(state, common.peerCertificates, quic, version, common.protocol, suite) else Server(state, common.peerCertificates, quic, version, common.protocol, suite)
-                detachedQuic = null
-                common.close()
-                transferred = true
-                return Result.success(result)
-            } finally {
-                if (!transferred) {
-                    try {
-                        if (result != null) result.close() else state.close()
-                    } finally {
-                        try {
-                            detachedQuic?.close()
-                        } finally {
-                            common.close()
-                        }
-                    }
-                }
-            }
+        public fun <Data> new(state: KernelState, common: CommonState): Result<KernelConnection<Data>, Error> {
+            return Result.Ok<KernelConnection<Data>, Error>(KernelConnection(state = state, peerCertificates = common.peerCertificates, quic = common.quic, negotiatedVersion = when (val tryResult = common.negotiatedVersion.okOr(Error.HandshakeNotComplete)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<KernelConnection<Data>, Error>(tryResult.errValue()) }, protocol = common.protocol, suite = when (val tryResult = common.suite.okOr(Error.HandshakeNotComplete)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<KernelConnection<Data>, Error>(tryResult.errValue()) }, data = Unit))
         }
     }
+}
 
-    public class Client internal constructor(
-        state: KernelState,
-        certificates: CertificateChain?,
-        quic: Quic,
-        version: ProtocolVersion,
-        protocol: Protocol,
-        suite: SupportedCipherSuite,
-    ) : KernelConnection(state, certificates, quic, version, protocol, suite) {
 /**
-         * Handle a `newSessionTicket` message from the peer.
-         *
-         * This will register the session ticket within with rustls so that it can
-         * be used to establish future TLS connections.
-         *
-         * # Getting the right payload
-         *
-         * This method expects to be passed the inner payload of the handshake
-         * message. This means that you will need to parse the header of the
-         * handshake message in order to determine the correct payload to pass in.
-         * The message format is described in [RFC 8446 section 4][0]. `payload`
-         * should not include the `msgType` or `length` fields.
-         *
-         * Code to parse out the payload should look something like this
-         * ```kotlin
-         * var offset = 0
-         * while (offset < message.size) {
-         *     require(message.size-offset >= 4)
-         *     require(message[offset] == 4u.toUByte())
-         *     val len = (message[offset+1].toInt() shl 16) or
-         *         (message[offset+2].toInt() shl 8) or message[offset+3].toInt()
-         *     offset += 4
-         *     require(len <= message.size-offset)
-         *     connection.handleNewSessionTicket(message.subList(offset,offset+len)).getOrThrow()
-         *     offset += len
-         * }
-         * ```
-         *
-         * # Errors
-         * This method will return an error if:
-         * - This connection is not a TLS 1.3 connection (in TLS 1.2 session tickets
-         *   are sent as part of the handshake).
-         * - The provided payload is not a valid `newSessionTicket` payload or has
-         *   extra unparsed trailing data.
-         * - An error occurs while the connection updates the session ticket store.
-         *
-         * [0]: https://datatracker.ietf.org/doc/html/rfc8446#section-4
-         */
-
-        public fun handleNewSessionTicket(payload: List<UByte>): Result<Unit> = handleClientTicket(payload)
+ * Handle a `newSessionTicket` message from the peer.
+ *
+ * This will register the session ticket within with rustls so that it can
+ * be used to establish future TLS connections.
+ *
+ * # Getting the right payload
+ *
+ * This method expects to be passed the inner payload of the handshake
+ * message. This means that you will need to parse the header of the
+ * handshake message in order to determine the correct payload to pass in.
+ * The message format is described in [RFC 8446 section 4][0]. `payload`
+ * should not include the `msgType` or `length` fields.
+ *
+ * Code to parse out the payload should look something like this
+ * ```kotlin
+ * @file:OptIn(ExperimentalUnsignedTypes.cls)
+ *
+ * import rustls.ContentType
+ * import rustls.HandshakeType
+ * import rustls.client.ClientConnectionData
+ * import rustls.kernel.KernelConnection
+ *
+ * public fun doctestEntry(): Result<Unit> {
+ *     fun doctest(conn: KernelConnection<ClientConnectionData>, typ: ContentType, message: List<UByte>): Result<Unit> {
+ *         var message = message
+ *         val conn1: KernelConnection<ClientConnectionData> = conn
+ *         val typ1: ContentType = typ
+ *         var message1: List<UByte> = message
+ *         // Processing for other messages not included in this example
+ *         check(typ1 == ContentType.Handshake)
+ *         // There may be multiple handshake payloads within a single handshake message.
+ *         while (!message1.isEmpty()) {
+ *             val (typ3, len, rest1) = when {
+ *                 message1.size >= 4 -> {
+ *                     val typ2 = message1[0]
+ *                     val a = message1[1]
+ *                     val b = message1[2]
+ *                     val c = message1[3]
+ *                     val rest = message1.subList(4, message1.size)
+ *                     Triple(HandshakeType.from(typ2), (run { val bytesTmp0 = ubyteArrayOf(0u.toUByte(), a, b, c); ((bytesTmp0[0].toUInt() shl 24) or (bytesTmp0[1].toUInt() shl 16) or (bytesTmp0[2].toUInt() shl 8) or bytesTmp0[3].toUInt()) }).toInt(), rest)
+ *                 }
+ *                 else -> error("error handling not included in this example")
+ *             }
+ *             // Processing for other messages not included in this example.
+ *             check(typ3 == HandshakeType.NewSessionTicket)
+ *             check(rest1.len() >= len) { "invalid handshake message" }
+ *             val (payload, rest2) = rest1.splitAt(len)
+ *             message1 = rest2
+ *             conn1.handleNewSessionTicket(payload).getOrElse { return Result.failure(it) }
+ *         }
+ *         return Result.success(Unit)
+ *     }
+ *     return Result.success(Unit)
+ * }
+ * ```
+ *
+ * # Errors
+ * This method will return an error if:
+ * - This connection is not a TLS 1.3 connection (in TLS 1.2 session tickets
+ *   are sent as part of the handshake).
+ * - The provided payload is not a valid `newSessionTicket` payload or has
+ *   extra unparsed trailing data.
+ * - An error occurs while the connection updates the session ticket store.
+ *
+ * [0]: https://datatracker.ietf.org/doc/html/rfc8446#section-4
+ */
+public fun KernelConnection<ClientConnectionData>.handleNewSessionTicket(payload: List<UByte>): Result<Unit, Error> {
+    // We want to return a more specific error here first if this is called
+    // on a non-TLS 1.3 connection since a parsing error isn't the real issue
+    // here.
+    if (this.protocolVersion() != ProtocolVersion.Tlsv13) {
+        return Result.Err<Unit, Error>(Error.General("TLS 1.2 session tickets may not be sent once the handshake has completed".into()))
     }
-    public class Server internal constructor(
-        state: KernelState,
-        certificates: CertificateChain?,
-        quic: Quic,
-        version: ProtocolVersion,
-        protocol: Protocol,
-        suite: SupportedCipherSuite,
-    ) : KernelConnection(state, certificates, quic, version, protocol, suite)
-    private var closed = false
-    private fun ensureOpen() {
-        check(!closed) { "kernel connection has been closed" }
-    }
-    public override fun close() {
-        if (!closed) {
-            closed = true
-            try {
-                ownedState.close()
-            } finally {
-                quic.close()
-            }
-        }
-    }
+    val nst = when (val tryResult = NewSessionTicketPayloadTls13.readBytes(payload)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+    val cx = KernelContext(peerCertificates = this.peerCertificates, protocol = this.protocol, quic = this.quic)
+    return this.state.handleNewSessionTicket(cx, nst)
 }
 
-internal interface KernelState : AutoCloseable {
-    /** Release the owned connection state and secrets. Closing must be idempotent. */
-    override fun close()
+public interface KernelState {
+    /**
+     * Update the traffic secret for the specified direction on the connection.
+     */
+    public fun updateSecrets(dir: Direction): Result<ConnectionTrafficSecrets, Error>
 
-    /** Update the traffic secret for the specified direction on the connection. */
-    fun updateSecrets(dir: Direction): Result<ConnectionTrafficSecrets>
-
-    /** Handle a new session ticket, used only for client connections. */
-    fun handleNewSessionTicket(cx: KernelContext, message: NewSessionTicketPayloadTls13): Result<Unit>
+    /**
+     * Handle a new session ticket.
+     *
+     * This will only ever be called for client connections, as [KernelConnection]
+     * only exposes the relevant API for client connections.
+     */
+    public fun handleNewSessionTicket(cx: KernelContext, message: NewSessionTicketPayloadTls13): Result<Unit, Error>
 }
 
-internal class KernelContext(
-    internal val peerCertificates: CertificateChain?,
-    internal val protocol: Protocol,
-    internal val quic: Quic,
+public open class KernelContext(
+    public var peerCertificates: CertificateChain?,
+    public var protocol: Protocol,
+    public var quic: Quic,
 ) {
-    internal fun isQuic(): Boolean = protocol == Protocol.Quic
+    public open fun isQuic(): Boolean = this.protocol == Protocol.Quic
+
+    public companion object
 }
 
-internal enum class Direction {
-    Transmit,
-    Receive,
+public sealed class Direction {
+    public data object Transmit : Direction()
+    public data object Receive : Direction()
+
+    public fun rustEquals(other: Direction): Boolean = this == other
+
+    private fun kmDiscriminant(): Int =
+        when (this) {
+        Transmit -> 0
+        Receive -> 1
+        }
+
+    public fun toByte(): Byte = kmDiscriminant().toByte()
+
+    public fun toUByte(): UByte = kmDiscriminant().toUByte()
+
+    public fun toShort(): Short = kmDiscriminant().toShort()
+
+    public fun toUShort(): UShort = kmDiscriminant().toUShort()
+
+    public fun toInt(): Int = kmDiscriminant()
+
+    public fun toUInt(): UInt = kmDiscriminant().toUInt()
+
+    public fun toLong(): Long = kmDiscriminant().toLong()
+
+    public fun toULong(): ULong = kmDiscriminant().toULong()
 }

@@ -1,92 +1,59 @@
 // port-lint: source crypto/ring/hash.rs
-@file:OptIn(ExperimentalUnsignedTypes::class)
-
 package io.github.kotlinmania.rustls.crypto.ring.hash
 
+import io.github.kotlinmania.rustlang.core.clone.clone
 import io.github.kotlinmania.rustls.crypto.hash.Output
+import io.github.kotlinmania.rustls.crypto.ring.Algorithm
+import io.github.kotlinmania.rustls.crypto.ring.Digest
 import io.github.kotlinmania.rustls.msgs.enums.HashAlgorithm
-import io.github.kotlinmania.sha2.Sha256
-import io.github.kotlinmania.sha2.Sha384
-import io.github.kotlinmania.rustls.crypto.hash.Context as HashContext
-import io.github.kotlinmania.rustls.crypto.hash.Hash as HashFunction
 
-internal val SHA256: Hash = Hash(DigestAlgorithm.SHA256, HashAlgorithm.Sha256)
-internal val SHA384: Hash = Hash(DigestAlgorithm.SHA384, HashAlgorithm.Sha384)
+public var SHA256: Hash = Hash(SHA256, HashAlgorithm.Sha256)
 
-internal enum class DigestAlgorithm {
-    SHA256,
-    SHA384,
-}
+public var SHA384: Hash = Hash(SHA384, HashAlgorithm.Sha384)
 
-internal class Hash(
-    private val digestAlgorithm: DigestAlgorithm,
-    private val hashAlgorithm: HashAlgorithm,
-) : HashFunction {
-    override fun start(): HashContext = Context(newContext())
+public open class Hash(
+    public var field0: Algorithm,
+    public var field1: HashAlgorithm,
+) : io.github.kotlinmania.rustls.crypto.hash.Hash {
+    public override fun start(): io.github.kotlinmania.rustls.crypto.hash.Context = Context(Context.new(this.field0))
 
-    override fun hash(data: List<UByte>): Output {
-        val context = newContext()
-        context.update(data.map { it.toByte() }.toByteArray())
-        return convert(context.finish())
+    public override fun hashCode(): Int {
+        var bytes = 0
+        val ctx = Context.new(this.field0)
+        ctx.update(bytes)
+        convert(ctx.finish())
+        return bytes
     }
 
-    override fun outputLen(): Int =
-        when (digestAlgorithm) {
-            DigestAlgorithm.SHA256 -> 32
-            DigestAlgorithm.SHA384 -> 48
+    public override fun outputLen(): Int = this.field0.outputLen()
+
+    public override fun algorithm(): HashAlgorithm = this.field1
+
+    public override fun fips(): Boolean = io.github.kotlinmania.rustls.crypto.ring.fips()
+
+    public companion object
+}
+
+public open class Context(
+    public var value: Context,
+) : io.github.kotlinmania.rustls.crypto.hash.Context {
+    public var field0: Context
+        get() = value
+        set(v) {
+            value = v
         }
 
-    override fun algorithm(): HashAlgorithm = hashAlgorithm
+    public override fun forkFinish(): Output = convert(this.value.clone().finish())
 
-    override fun fips(): Boolean = false
+    public override fun fork(): io.github.kotlinmania.rustls.crypto.hash.Context = Context(this.value.clone())
 
-    private fun newContext(): DigestState =
-        when (digestAlgorithm) {
-            DigestAlgorithm.SHA256 -> Sha256State(Sha256())
-            DigestAlgorithm.SHA384 -> Sha384State(Sha384())
-        }
-}
+    public override fun finish(): Output = convert(this.value.finish())
 
-private class Context(
-    private var digest: DigestState?,
-) : HashContext {
-    override fun forkFinish(): Output = convert(active().copy().finish())
-
-    override fun fork(): HashContext = Context(active().copy())
-
-    override fun finish(): Output {
-        val context = active()
-        digest = null
-        return convert(context.finish())
+    public override fun update(data: List<UByte>) {
+        this.value.update(data)
     }
 
-    override fun update(data: List<UByte>) {
-        active().update(data.map { it.toByte() }.toByteArray())
-    }
-
-    private fun active(): DigestState = checkNotNull(digest) { "hash context has been consumed" }
+    public companion object
 }
 
-private fun convert(value: ByteArray): Output = Output.new(value.asUByteArray().asList())
-
-private sealed interface DigestState {
-    fun update(data: ByteArray)
-    fun copy(): DigestState
-    fun finish(): ByteArray
-}
-
-private class Sha256State(
-    private val state: Sha256,
-) : DigestState {
-    override fun update(data: ByteArray) = state.update(data)
-    override fun copy(): DigestState = Sha256State(state.copy())
-    override fun finish(): ByteArray = state.finalize()
-}
-
-private class Sha384State(
-    private val state: Sha384,
-) : DigestState {
-    override fun update(data: ByteArray) = state.update(data)
-    override fun copy(): DigestState = Sha384State(state.copy())
-    override fun finish(): ByteArray = state.finalize()
-}
+public fun convert(value: Digest): Output = Output.new(value.asRef())

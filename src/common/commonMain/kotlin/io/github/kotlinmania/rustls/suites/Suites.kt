@@ -4,7 +4,6 @@ package io.github.kotlinmania.rustls.suites
 import io.github.kotlinmania.rustls.commonstate.Protocol
 import io.github.kotlinmania.rustls.crypto.cipher.AeadKey
 import io.github.kotlinmania.rustls.crypto.cipher.Iv
-import io.github.kotlinmania.rustls.crypto.hash.Hash
 import io.github.kotlinmania.rustls.enums.CipherSuite
 import io.github.kotlinmania.rustls.enums.SignatureAlgorithm
 import io.github.kotlinmania.rustls.enums.SignatureScheme
@@ -19,7 +18,7 @@ import io.github.kotlinmania.rustls.versions.TLS13
 /**
  * Common state for cipher suites (both for TLS 1.2 and TLS 1.3)
  */
-public data class CipherSuiteCommon(
+public open class CipherSuiteCommon(
     /**
      * The TLS enumeration naming this cipher suite.
      */
@@ -27,7 +26,7 @@ public data class CipherSuiteCommon(
     /**
      * Which hash function the suite uses.
      */
-    public var hashProvider: Hash,
+    public var hashProvider: Any,
     /**
      * Number of TCP-TLS messages that can be safely encrypted with a single key of this type
      *
@@ -44,17 +43,16 @@ public data class CipherSuiteCommon(
      * probability to one in 2<sup>60</sup>.  See [AEBounds] (Table 1) and [draft-irtf-aead-limits-08]:
      *
      * ```kotlin
-     * import kotlin.math.pow
-     * import kotlin.math.sqrt
-     * val probability = 2.0.pow(-60.0)
-     * val blocks = (1 shl 14) / 16 + 1
-     * val limit = ((sqrt(probability) * 2.0.pow(64.0) - 1) / (blocks + 1)).toLong()
-     * println(64 - limit.countLeadingZeroBits()) //24
+     * >>> p = 2 * * - 60
+     * >>> L = (2 ** 14 // 16) + 1
+     * >>> qlim = (math.sqrt(p) * (2 ** (129 // 2)) - 1) / (L + 1)
+     * >>> print(int(qlim).bitLength())
+     * 24
      * ```
      * [AEBounds]: https://eprint.iacr.org/2024/051.pdf
      * [draft-irtf-aead-limits-08]: https://www.ietf.org/archive/id/draft-irtf-cfrg-aead-limits-08.html#section-5.1.1
      *
-     * For chacha20-poly1305 implementations, this should be set to `ULong.MAX_VALUE`:
+     * For chacha20-poly1305 implementations, this should be set to `ULong.MAX`:
      * see <https://www.ietf.org/archive/id/draft-irtf-cfrg-aead-limits-08.html#section-5.2.1>
      */
     public var confidentialityLimit: ULong,
@@ -64,7 +62,9 @@ public data class CipherSuiteCommon(
      *
      * This means all the constituent parts that do cryptography return `true` for `fips()`.
      */
-    public fun fips(): Boolean = this.hashProvider.fips()
+    public open fun fips(): Boolean = this.hashProvider.fips()
+
+    public companion object
 }
 
 /**
@@ -74,48 +74,35 @@ public data class CipherSuiteCommon(
  * [CipherSuite], which carries solely a cipher suite identifier.
  */
 public sealed class SupportedCipherSuite {
-    public fun clone(): SupportedCipherSuite =
-        when (this) {
-            is Tls12 -> Tls12(value)
-            is Tls13 -> Tls13(value)
-        }
-    public companion object {
-        public fun from(suite: Tls12CipherSuite): SupportedCipherSuite = Tls12(suite)
-        public fun from(suite: Tls13CipherSuite): SupportedCipherSuite = Tls13(suite)
-    }
-
     /**
      * A TLS 1.2 cipher suite
      */
-    public data class Tls12(
-        public var value: Tls12CipherSuite,
-    ) : SupportedCipherSuite()
-
+    public data class Tls12(public var value: Tls12CipherSuite) : SupportedCipherSuite()
     /**
      * A TLS 1.3 cipher suite
      */
-    public data class Tls13(
-        public var value: Tls13CipherSuite,
-    ) : SupportedCipherSuite()
+    public data class Tls13(public var value: Tls13CipherSuite) : SupportedCipherSuite()
+
+    public fun rustEquals(other: SupportedCipherSuite): Boolean = this == other
 
     /**
      * The cipher suite's identifier
      */
-    public fun suite(): CipherSuite = this.common().suite
+    public open fun suite(): CipherSuite = this.common().suite
 
     /**
      * The hash function the ciphersuite uses.
      */
-    internal fun hashProvider(): Hash = this.common().hashProvider
+    public open fun hashProvider(): Any = this.common().hashProvider
 
-    internal fun common(): CipherSuiteCommon =
+    public open fun common(): CipherSuiteCommon =
         when (this) {
             is Tls12 -> {
-                val (inner) = this
+                val (inner) = this as Tls12
                 inner.common
             }
             is Tls13 -> {
-                val (inner1) = this
+                val (inner1) = this as Tls13
                 inner1.common
             }
         }
@@ -123,11 +110,11 @@ public sealed class SupportedCipherSuite {
     /**
      * Return the inner `Tls13CipherSuite` for this suite, if it is a TLS1.3 suite.
      */
-    public fun tls13(): Tls13CipherSuite? =
+    public open fun tls13(): Tls13CipherSuite? =
         when (this) {
             is Tls12 -> null
             is Tls13 -> {
-                val (inner) = this
+                val (inner) = this as Tls13
                 inner
             }
         }
@@ -135,7 +122,7 @@ public sealed class SupportedCipherSuite {
     /**
      * Return supported protocol version for the cipher suite.
      */
-    public fun version(): SupportedProtocolVersion =
+    public open fun version(): SupportedProtocolVersion =
         when (this) {
             is Tls12 -> TLS12
             is Tls13 -> TLS13
@@ -145,13 +132,13 @@ public sealed class SupportedCipherSuite {
      * Return true if this suite is usable for a key only offering `sigAlg`
      * signatures.  This resolves to true for all TLS1.3 suites.
      */
-    public fun usableForSignatureAlgorithm(sigAlg: SignatureAlgorithm): Boolean =
+    public open fun usableForSignatureAlgorithm(sigAlg: SignatureAlgorithm): Boolean =
         when (this) {
             is Tls13 -> true
             // no constraint expressed by ciphersuite (e.g., TLS1.3)
             is Tls12 -> {
-                val (inner) = this
-                inner.sign.any { scheme -> scheme.algorithm() == sigAlg }
+                val (inner) = this as Tls12
+                inner.sign.iter().any({ scheme -> scheme.algorithm() == sigAlg })
             }
         }
 
@@ -161,23 +148,23 @@ public sealed class SupportedCipherSuite {
      * All cipher suites are usable for TCP-TLS.  Only TLS1.3 suites
      * with `Tls13CipherSuite.quic` provided are usable for QUIC.
      */
-    internal fun usableForProtocol(proto: Protocol): Boolean =
+    public open fun usableForProtocol(proto: Protocol): Boolean =
         when (proto) {
             Protocol.Tcp -> true
-            Protocol.Quic -> this.tls13()?.quic != null
+            Protocol.Quic -> this.tls13()?.let({ cs -> cs.quic }) != null
         }
 
     /**
      * Return `true` if this is backed by a FIPS-approved implementation.
      */
-    public fun fips(): Boolean =
+    public open fun fips(): Boolean =
         when (this) {
             is Tls12 -> {
-                val (cs) = this
+                val (cs) = this as Tls12
                 cs.fips()
             }
             is Tls13 -> {
-                val (cs1) = this
+                val (cs1) = this as Tls13
                 cs1.fips()
             }
         }
@@ -188,11 +175,11 @@ public sealed class SupportedCipherSuite {
      * TLS 1.3 cipher suites support both ECDHE and DHE key exchange, but TLS 1.2 suites
      * support one or the other.
      */
-    internal fun keyExchangeAlgorithms(): List<KeyExchangeAlgorithm> =
+    public open fun keyExchangeAlgorithms(): List<KeyExchangeAlgorithm> =
         when (this) {
             is Tls12 -> {
-                val (tls12) = this
-                listOf(tls12.kx)
+                val (tls12) = this as Tls12
+                tls12.kx
             }
             is Tls13 -> ALL_KEY_EXCHANGE_ALGORITHMS
         }
@@ -203,24 +190,26 @@ public sealed class SupportedCipherSuite {
      * TLS 1.3 cipher suites support all key exchange types, but TLS 1.2 suites
      * support only one.
      */
-    internal fun usableForKxAlgorithm(kxa: KeyExchangeAlgorithm): Boolean =
+    public open fun usableForKxAlgorithm(kxa: KeyExchangeAlgorithm): Boolean =
         when (this) {
             is Tls12 -> {
-                val (tls12) = this
+                val (tls12) = this as Tls12
                 tls12.kx == kxa
             }
             is Tls13 -> true
         }
 
-    public final override fun toString(): String = suite().toString()
+    public open fun fmt(f: StringBuilder) {
+        this.suite().fmt(f)
+    }
 }
 
 /**
  * Return true if `sigscheme` is usable by any of the given suites.
  */
-internal fun compatibleSigschemeForSuites(sigscheme: SignatureScheme, commonSuites: List<SupportedCipherSuite>): Boolean {
+public fun compatibleSigschemeForSuites(sigscheme: SignatureScheme, commonSuites: List<SupportedCipherSuite>): Boolean {
     val sigalg = sigscheme.algorithm()
-    return commonSuites.any { suite -> suite.usableForSignatureAlgorithm(sigalg) }
+    return commonSuites.any({ suite -> suite.usableForSignatureAlgorithm(sigalg) })
 }
 
 /**
@@ -230,63 +219,33 @@ internal fun compatibleSigschemeForSuites(sigscheme: SignatureScheme, commonSuit
  * to configure kTLS for a socket, and have the kernel take over encryption
  * and/or decryption.
  */
-public class ExtractedSecrets(
-    tx: TrafficSecretsWithSequence,
-    rx: TrafficSecretsWithSequence,
-) : AutoCloseable {
-    private val ownedTx = OwnedValue(tx)
-    private val ownedRx = OwnedValue(rx)
-
-    /** Sequence number and secrets for the transmit direction. */
-    public var tx: TrafficSecretsWithSequence get() = ownedTx.value
-        set(value) {
-            ownedTx.value = value
-        }
-
-    /** Sequence number and secrets for the receive direction. */
-    public var rx: TrafficSecretsWithSequence get() = ownedRx.value
-        set(value) {
-            ownedRx.value = value
-        }
-    public override fun close() {
-        try {
-            ownedTx.close()
-        } finally {
-            ownedRx.close()
-        }
-    }
+public open class ExtractedSecrets(
+    /**
+     * sequence number and secrets for the "tx" (transmit) direction
+     */
+    public var tx: Pair<ULong, ConnectionTrafficSecrets>,
+    /**
+     * sequence number and secrets for the "rx" (receive) direction
+     */
+    public var rx: Pair<ULong, ConnectionTrafficSecrets>,
+) {
+    public companion object
 }
 
 /**
  * [ExtractedSecrets] minus the sequence numbers
  */
-internal class PartiallyExtractedSecrets(
-    tx: ConnectionTrafficSecrets,
-    rx: ConnectionTrafficSecrets,
-) : AutoCloseable {
-    private val ownedTx = OwnedValue(tx)
-    private val ownedRx = OwnedValue(rx)
-
-    /** Secrets for the transmit direction. */
-    internal var tx: ConnectionTrafficSecrets get() = ownedTx.value
-        set(value) {
-            ownedTx.value = value
-        }
-
-    /** Secrets for the receive direction. */
-    internal var rx: ConnectionTrafficSecrets get() = ownedRx.value
-        set(value) {
-            ownedRx.value = value
-        }
-    internal fun takeTx(): ConnectionTrafficSecrets = ownedTx.take()
-    internal fun takeRx(): ConnectionTrafficSecrets = ownedRx.take()
-    public override fun close() {
-        try {
-            ownedTx.close()
-        } finally {
-            ownedRx.close()
-        }
-    }
+public open class PartiallyExtractedSecrets(
+    /**
+     * secrets for the "tx" (transmit) direction
+     */
+    public var tx: ConnectionTrafficSecrets,
+    /**
+     * secrets for the "rx" (receive) direction
+     */
+    public var rx: ConnectionTrafficSecrets,
+) {
+    public companion object
 }
 
 /**
@@ -296,92 +255,17 @@ internal class PartiallyExtractedSecrets(
  * The only other piece of information needed is the sequence number,
  * which is in [ExtractedSecrets].
  */
-public sealed class ConnectionTrafficSecrets(
-    key: AeadKey,
-    public var iv: Iv,
-) : AutoCloseable {
-    private val ownedKey = OwnedValue(key)
-
-    /** Borrow the owned AEAD key. Replacing it releases the previous key. */
-    public var key: AeadKey get() = ownedKey.value
-        set(value) {
-            ownedKey.value = value
-        }
-    public fun takeKey(): AeadKey = ownedKey.take()
-    public override fun close() {
-        ownedKey.close()
-    }
-
+public sealed class ConnectionTrafficSecrets {
     /**
      * Secrets for the AES_128_GCM AEAD algorithm
      */
-    public class Aes128Gcm(
-        key: AeadKey,
-        iv: Iv,
-    ) : ConnectionTrafficSecrets(key, iv)
-
+    public data class Aes128Gcm(public var key: AeadKey, public var iv: Iv) : ConnectionTrafficSecrets()
     /**
      * Secrets for the AES_256_GCM AEAD algorithm
      */
-    public class Aes256Gcm(
-        key: AeadKey,
-        iv: Iv,
-    ) : ConnectionTrafficSecrets(key, iv)
-
+    public data class Aes256Gcm(public var key: AeadKey, public var iv: Iv) : ConnectionTrafficSecrets()
     /**
      * Secrets for the CHACHA20_POLY1305 AEAD algorithm
      */
-    public class Chacha20Poly1305(
-        key: AeadKey,
-        iv: Iv,
-    ) : ConnectionTrafficSecrets(key, iv)
-}
-
-/** Sequence number and owned secrets for one traffic direction. */
-public class TrafficSecretsWithSequence(
-    public var sequence: ULong,
-    secrets: ConnectionTrafficSecrets,
-) : AutoCloseable {
-    private val ownedSecrets = OwnedValue(secrets)
-    public var secrets: ConnectionTrafficSecrets get() = ownedSecrets.value
-        set(value) {
-            ownedSecrets.value = value
-        }
-    public operator fun component1(): ULong = sequence
-    public operator fun component2(): ConnectionTrafficSecrets = secrets
-    public fun takeSecrets(): ConnectionTrafficSecrets = ownedSecrets.take()
-    public override fun close() {
-        ownedSecrets.close()
-    }
-}
-
-private class OwnedValue<T : AutoCloseable>(
-    value: T,
-) : AutoCloseable {
-    private var owned: T? = value
-    private var closed = false
-    var value: T
-        get() {
-            check(!closed) { "owned secret has been closed" }
-            return checkNotNull(owned) { "owned secret has been moved" }
-        }
-        set(value) {
-            check(!closed) { "owned secret has been closed" }
-            val previous = owned
-            owned = value
-            if (previous !== value) previous?.close()
-        }
-    fun take(): T {
-        val value = this.value
-        owned = null
-        return value
-    }
-    override fun close() {
-        if (!closed) {
-            closed = true
-            val value = owned
-            owned = null
-            value?.close()
-        }
-    }
+    public data class Chacha20Poly1305(public var key: AeadKey, public var iv: Iv) : ConnectionTrafficSecrets()
 }

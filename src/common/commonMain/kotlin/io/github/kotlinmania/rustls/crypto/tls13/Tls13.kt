@@ -3,114 +3,118 @@
 
 package io.github.kotlinmania.rustls.crypto.tls13
 
+import io.github.kotlinmania.rustlang.core.mem.get
+import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustlang.core.slice.chunksMut
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.len
 import io.github.kotlinmania.rustls.crypto.ActiveKeyExchange
 import io.github.kotlinmania.rustls.crypto.hmac.Hmac
 import io.github.kotlinmania.rustls.crypto.hmac.Key
 import io.github.kotlinmania.rustls.crypto.hmac.Tag
+import io.github.kotlinmania.rustls.error.Error
 import io.github.kotlinmania.rustls.versions.TLS13
-import io.github.kotlinmania.zeroize.zeroize
 
 /**
  * Implementation of `HkdfExpander` via `hmac.Key`.
  */
-public class HkdfExpanderUsingHmac internal constructor(
-    private val value: Key,
+public open class HkdfExpanderUsingHmac(
+    public var value: Key,
 ) : HkdfExpander {
-    private fun expandUnchecked(info: List<List<UByte>>, output: ByteArray) {
-        var term = Tag.new(emptyList())
-        try {
-            var offset = 0
-            var counter = 1
-            while (offset < output.size) {
-                val next = value.signConcat(term.asRef(), info, listOf(counter.toUByte()))
-                term.close()
-                term = next
-                val chunkLength = minOf(value.tagLen(), output.size - offset)
-                val bytes = term.asRef()
-                for (index in 0 until chunkLength) output[offset + index] = bytes[index].toByte()
-                offset += chunkLength
-                counter++
-            }
-        } finally {
-            term.close()
+    public var field0: Key
+        get() = value
+        set(v) {
+            value = v
+        }
+
+    public open fun expandUnchecked(info: List<List<UByte>>, output: MutableList<UByte>) {
+        var term = Tag.new("".encodeToByteArray())
+        for ((n, chunk) in output.chunksMut(this.value.tagLen()).mapIndexed { index, item -> Pair(index, item) }) {
+            term = this.value.signConcat(term.asRef(), info, ubyteArrayOf((n + 1).toUByte()))
+            chunk.copyFromSlice(term.asRef()[0 until chunk.len()])
         }
     }
 
-    public override fun expandSlice(info: List<List<UByte>>, output: ByteArray): Result<Unit> {
+    public override fun expandSlice(info: List<List<UByte>>, output: MutableList<UByte>): Result<Unit, OutputLengthError> {
         if (output.size > 255 * this.value.tagLen()) {
-            return Result.failure(OutputLengthError())
+            return Result.Err<Unit, OutputLengthError>(OutputLengthError())
         }
         this.expandUnchecked(info, output)
-        return Result.success(Unit)
+        return Result.Ok<Unit, OutputLengthError>(Unit)
     }
 
     public override fun expandBlock(info: List<List<UByte>>): OkmBlock {
-        val output = ByteArray(value.tagLen())
-        try {
-            expandUnchecked(info, output)
-            return OkmBlock.new(output)
-        } finally {
-            output.zeroize()
-        }
+        val tag = UByteArray((Tag.MAX_LEN).toInt()) { 0u.toUByte() }
+        val reducedTag = ((tag).sliceArray(0 until this.value.tagLen()))
+        this.expandUnchecked(info, reducedTag)
+        return OkmBlock.new(reducedTag)
     }
 
     public override fun hashLen(): Int = this.value.tagLen()
+
+    public companion object
 }
 
 /**
  * Implementation of `Hkdf` (and thence `HkdfExpander`) via `hmac.Hmac`.
  */
-public class HkdfUsingHmac(
-    public val value: Hmac,
-) : Hkdf,
-    HkdfPrkExtract {
+public open class HkdfUsingHmac(
+    public var value: Hmac,
+) : Hkdf, HkdfPrkExtract {
+    public var field0: Hmac
+        get() = value
+        set(v) {
+            value = v
+        }
+
     public override fun extractFromZeroIkm(salt: List<UByte>?): HkdfExpander {
-        val zeroes = List(value.hashOutputLen()) { 0u.toUByte() }
-        return extractFromSecret(salt, zeroes)
+        val zeroes = UByteArray((Tag.MAX_LEN).toInt()) { 0u.toUByte() }
+        return HkdfExpanderUsingHmac(this.value.withKey(this.extractPrkFromSecret(salt, ((zeroes).sliceArray(0 until this.value.hashOutputLen())))))
     }
 
-    public override fun extractFromSecret(salt: List<UByte>?, secret: List<UByte>): HkdfExpander {
-        val prk = extractPrkFromSecret(salt, secret)
-        try {
-            return HkdfExpanderUsingHmac(value.withKey(prk.map { it.toUByte() }))
-        } finally {
-            prk.zeroize()
-        }
-    }
+    public override fun extractFromSecret(salt: List<UByte>?, secret: List<UByte>): HkdfExpander = HkdfExpanderUsingHmac(this.value.withKey(this.extractPrkFromSecret(salt, secret)))
 
     public override fun expanderForOkm(okm: OkmBlock): HkdfExpander = HkdfExpanderUsingHmac(this.value.withKey(okm.asRef()))
 
     public override fun hmacSign(key: OkmBlock, message: List<UByte>): Tag = this.value.withKey(key.asRef()).sign(listOf(message))
 
-    public override fun extractPrkFromSecret(salt: List<UByte>?, secret: List<UByte>): ByteArray {
-        val actualSalt = salt ?: List(value.hashOutputLen()) { 0u.toUByte() }
-        return value.withKey(actualSalt).sign(listOf(secret)).use { tag ->
-            tag.asRef().map { it.toByte() }.toByteArray()
-        }
+    public override fun extractPrkFromSecret(salt: List<UByte>?, secret: List<UByte>): List<UByte> {
+        val zeroes = UByteArray((Tag.MAX_LEN).toInt()) { 0u.toUByte() }
+        val salt2 =
+            when (salt) {
+                null -> ((zeroes).sliceArray(0 until this.value.hashOutputLen()))
+                else -> {
+                    val salt1 = salt
+                    salt1
+                }
+            }
+        return this.value.withKey(salt2).sign(listOf(secret)).asRef().toVec()
     }
+
+    public companion object
 }
 
 /**
- * Implementation of `HKDF-Expand` with an implicitly stored and immutable `PRK`.
+ * Implementation of `HKDF - Expand` with an implicitly stored and immutable `PRK`.
  */
 public interface HkdfExpander {
     /**
-     * `HKDF-Expand(PRK, info, L)` into a slice.
+     * `HKDF - Expand(PRK, info, L)` into a slice.
      *
      * Where:
      *
      * - `PRK` is the implicit key material represented by this instance.
-     * - `L` is `output.size`.
+     * - `L` is `output.len()`.
      * - `info` is a slice of byte slices, which should be processed sequentially
      *   (or concatenated if that is not possible).
      *
      * Returns `Err(OutputLengthError)` if `L` is larger than `255 * HashLen`.
      * Otherwise, writes to `output`.
      */
-    public fun expandSlice(info: List<List<UByte>>, output: ByteArray): Result<Unit>
+    public fun expandSlice(info: List<List<UByte>>, output: MutableList<UByte>): Result<Unit, OutputLengthError>
 
     /**
-     * `HKDF-Expand(PRK, info, L = HashLen)` returned as a value.
+     * `HKDF - Expand(PRK, info, L = HashLen)` returned as a value.
      *
      * - `PRK` is the implicit key material represented by this instance.
      * - `L: = HashLen`.
@@ -125,7 +129,7 @@ public interface HkdfExpander {
     /**
      * Return what `HashLen` is for this instance.
      *
-     * This must be no larger than [OkmBlock.MAX_LEN].
+     * This must be no larger than [OkmBlock.MaxLen].
      */
     public fun hashLen(): Int
 }
@@ -143,16 +147,16 @@ public interface Hkdf {
     /**
      * `HKDF - Extract(salt, 0_HashLen)`
      *
-     * a zero-byte string of hash-output length is a string of `HashLen` zero bytes.
+     * `0_HashLen` is a string of `HashLen` zero bytes.
      *
-     * A `salt` of `null` should be treated as a sequence of `HashLen` zero bytes.
+     * A `salt` of `None` should be treated as a sequence of `HashLen` zero bytes.
      */
     public fun extractFromZeroIkm(salt: List<UByte>?): HkdfExpander
 
     /**
      * `HKDF - Extract(salt, secret)`
      *
-     * A `salt` of `null` should be treated as a sequence of `HashLen` zero bytes.
+     * A `salt` of `None` should be treated as a sequence of `HashLen` zero bytes.
      */
     public fun extractFromSecret(salt: List<UByte>?, secret: List<UByte>): HkdfExpander
 
@@ -163,11 +167,10 @@ public interface Hkdf {
      * `kx.complete(peerPubKey)` and then using this as the input keying material to
      * `HKDF - Extract`.
      *
-     * A `salt` of `null` should be treated as a sequence of `HashLen` zero bytes.
+     * A `salt` of `None` should be treated as a sequence of `HashLen` zero bytes.
      */
-    public fun extractFromKxSharedSecret(salt: List<UByte>?, kx: ActiveKeyExchange, peerPubKey: List<UByte>): Result<HkdfExpander> {
-        val secret = kx.completeForTlsVersion(peerPubKey, TLS13).getOrElse { return Result.failure(it) }
-        return secret.use { Result.success(extractFromSecret(salt, it.secretBytes())) }
+    public fun extractFromKxSharedSecret(salt: List<UByte>?, kx: ActiveKeyExchange, peerPubKey: List<UByte>): Result<HkdfExpander, Error> {
+        return Result.Ok<HkdfExpander, Error>(this.extractFromSecret(salt, when (val tryResult = kx.completeForTlsVersion(peerPubKey, TLS13)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<HkdfExpander, Error>(tryResult.errValue()) }.secretBytes()))
     }
 
     /**
@@ -203,20 +206,20 @@ public interface Hkdf {
  * to use the extracted PRK directly for purposes other than an immediate expansion.
  * This trait can be implemented to offer this functionality when it is required.
  */
-internal interface HkdfPrkExtract : Hkdf {
+public interface HkdfPrkExtract : Hkdf {
     /**
      * `HKDF - Extract(salt, secret)`
      *
-     * A `salt` of `null` should be treated as a sequence of `HashLen` zero bytes.
+     * A `salt` of `None` should be treated as a sequence of `HashLen` zero bytes.
      *
      * In most cases you should prefer [Hkdf.extractFromSecret] and using the
      * returned [HkdfExpander] instead of handling the PRK directly.
      */
-    public fun extractPrkFromSecret(salt: List<UByte>?, secret: List<UByte>): ByteArray
+    public fun extractPrkFromSecret(salt: List<UByte>?, secret: List<UByte>): List<UByte>
 }
 
 /**
- * `HKDF-Expand(PRK, info, L)` to construct any type from a byte array.
+ * `HKDF - Expand(PRK, info, L)` to construct any type from a byte array.
  *
  * - `PRK` is the implicit key material represented by this instance.
  * - `L: = N`; N is the size of the byte array.
@@ -226,58 +229,47 @@ internal interface HkdfPrkExtract : Hkdf {
  * This is infallible, because the set of types (and therefore their length) is known
  * at compile time.
  */
-public fun <T> expand(expander: HkdfExpander, info: List<List<UByte>>, length: Int, fromBytes: (ByteArray) -> T): T {
-    require(length >= 0)
-    val output = ByteArray(length)
-    expander.expandSlice(info, output).getOrElse { throw IllegalStateException("expand type parameter T is too large", it) }
-    return fromBytes(output)
+public fun <T> expand(expander: HkdfExpander, info: List<List<UByte>>, n: Int, fromTFn: (UByteArray) -> T): T {
+    val output = UByteArray(n) { 0u.toUByte() }
+    expander.expandSlice(info, output).expect("expand type parameter T is too large")
+    return fromTFn(output)
 }
-
-public fun expand(expander: HkdfExpander, info: List<List<UByte>>, length: Int): ByteArray =
-    expand(expander, info, length) { it }
 
 /**
  * Output key material from HKDF, as a value type.
  */
-public class OkmBlock private constructor(
-    private val buf: UByteArray,
-    private val used: Int,
-) : AutoCloseable {
-    private var closed = false
-    public fun clone(): OkmBlock {
-        check(!closed) { "OKM block has been closed" }
-        return OkmBlock(buf.copyOf(), used)
+public open class OkmBlock(
+    public var buf: UByteArray,
+    public var used: Int,
+) : AsRef<List<UByte>>, AutoCloseable {
+    public open fun clone(): OkmBlock = OkmBlock(buf, used)
+
+    override fun close() {
+        this.drop()
     }
 
-    public override fun close() {
+    public open fun drop() {
         this.buf.zeroize()
-        closed = true
     }
 
-    public fun asRef(): List<UByte> {
-        check(!closed) { "OKM block has been closed" }
-        return this.buf.asList().subList(0, this.used)
-    }
+    public open fun asRef(): List<UByte> = ((this.buf).sliceArray(0 until this.used))
 
     public companion object {
         /**
          * Build a single OKM block by copying a byte slice.
          *
-         * The slice can be up to [OkmBlock.MAX_LEN] bytes in length.
+         * The slice can be up to [OkmBlock.MaxLen] bytes in length.
          */
         public fun new(bytes: List<UByte>): OkmBlock {
-            require(bytes.size <= MAX_LEN) { "OKM block exceeds maximum supported length" }
-            val block = OkmBlock(UByteArray(MAX_LEN), bytes.size)
-            bytes.toUByteArray().copyInto(block.buf)
-            return block
+            val tag = OkmBlock(buf = UByteArray((OkmBlock.MAX_LEN).toInt()) { 0u.toUByte() }, used = bytes.size)
+            run { val dstTmp0 = tag.buf; val srcTmp0 = bytes; for (idxTmp0 in srcTmp0.indices) dstTmp0[idxTmp0] = srcTmp0[idxTmp0] }
+            return tag
         }
 
         /**
          * Maximum supported HMAC tag size: supports up to SHA512.
          */
-        public fun new(bytes: ByteArray): OkmBlock = new(bytes.map { it.toUByte() })
-
-        public const val MAX_LEN: Int = 64
+        public val MAX_LEN: Int = 64
     }
 }
 
@@ -285,8 +277,6 @@ public class OkmBlock private constructor(
  * An error type used for `HkdfExpander.expandSlice` when
  * the slice exceeds the maximum HKDF output length.
  */
-public class OutputLengthError : Exception("HKDF output length exceeds 255 hash blocks") {
-    public fun fmt(f: StringBuilder) {
-        f.append("OutputLengthError")
-    }
+public open class OutputLengthError {
+    public companion object
 }

@@ -1,234 +1,558 @@
 // port-lint: source quic.rs
+@file:OptIn(ExperimentalUnsignedTypes::class)
+
 package io.github.kotlinmania.rustls.quic
 
-import io.github.kotlinmania.rustls.Error
+import io.github.kotlinmania.rustlang.alloc.alloc.Global
+import io.github.kotlinmania.rustlang.core.clone.clone
+import io.github.kotlinmania.rustlang.core.fmt.DebugStruct
+import io.github.kotlinmania.rustlang.core.mem.RustMutableReference
+import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustls.client.clientconn.ClientConfig
+import io.github.kotlinmania.rustls.client.clientconn.ClientConnectionData
+import io.github.kotlinmania.rustls.commonstate.CommonState
+import io.github.kotlinmania.rustls.commonstate.DEFAULT_BUFFER_LIMIT
+import io.github.kotlinmania.rustls.commonstate.Protocol
 import io.github.kotlinmania.rustls.commonstate.Side
+import io.github.kotlinmania.rustls.conn.ConnectionCore
 import io.github.kotlinmania.rustls.crypto.cipher.AeadKey
 import io.github.kotlinmania.rustls.crypto.cipher.Iv
-import io.github.kotlinmania.rustls.crypto.cipher.NONCE_LEN
 import io.github.kotlinmania.rustls.crypto.tls13.Hkdf
 import io.github.kotlinmania.rustls.crypto.tls13.HkdfExpander
 import io.github.kotlinmania.rustls.crypto.tls13.OkmBlock
 import io.github.kotlinmania.rustls.enums.AlertDescription
-import io.github.kotlinmania.rustls.msgs.codec.ByteSlice
-import io.github.kotlinmania.rustls.msgs.codec.MutableByteSlice
+import io.github.kotlinmania.rustls.enums.ContentType
+import io.github.kotlinmania.rustls.enums.ProtocolVersion
+import io.github.kotlinmania.rustls.error.Error
+import io.github.kotlinmania.rustls.msgs.base.Payload
+import io.github.kotlinmania.rustls.msgs.deframer.buffers.DeframerVecBuffer
+import io.github.kotlinmania.rustls.msgs.deframer.buffers.Locator
+import io.github.kotlinmania.rustls.msgs.handshake.ClientExtensionsInput
+import io.github.kotlinmania.rustls.msgs.handshake.ServerExtensionsInput
+import io.github.kotlinmania.rustls.msgs.handshake.TransportParameters
+import io.github.kotlinmania.rustls.msgs.message.inbound.InboundPlainMessage
+import io.github.kotlinmania.rustls.server.serverconn.ServerConfig
+import io.github.kotlinmania.rustls.server.serverconn.ServerConnectionData
 import io.github.kotlinmania.rustls.tls13.Tls13CipherSuite
 import io.github.kotlinmania.rustls.tls13.keyschedule.hkdfExpandLabel
 import io.github.kotlinmania.rustls.tls13.keyschedule.hkdfExpandLabelAeadKey
 import io.github.kotlinmania.rustls.tls13.keyschedule.hkdfExpandLabelBlock
+import io.github.kotlinmania.rustls.vecbuf.ChunkVecBuffer
 
-internal class Quic private constructor() : AutoCloseable {
-    /** QUIC transport parameters received from the peer during the handshake. */
-    internal var params: List<UByte>? = null
-    internal var alert: AlertDescription? = null
-    internal val hsQueue: ArrayDeque<QueuedHandshake> = ArrayDeque()
-    private var ownedEarly: OkmBlock? = null
-    private var ownedHandshake: Secrets? = null
-    private var ownedTraffic: Secrets? = null
-    private var closed = false
-    internal var earlySecret: OkmBlock?
-        get() = ownedEarly
-        set(value) {
-            check(!closed)
-            val previous = ownedEarly
-            ownedEarly = value
-            if (previous !== value) previous?.close()
-        }
-    internal var hsSecrets: Secrets?
-        get() = ownedHandshake
-        set(value) {
-            check(!closed)
-            val previous = ownedHandshake
-            ownedHandshake = value
-            if (previous !== value) previous?.close()
-        }
-    internal var trafficSecrets: Secrets?
-        get() = ownedTraffic
-        set(value) {
-            check(!closed)
-            val previous = ownedTraffic
-            ownedTraffic = value
-            if (previous !== value) previous?.close()
+/**
+ * A QUIC client or server connection.
+ */
+public sealed class Connection {
+    /**
+     * A client connection
+     */
+    public data class Client(public var value: ClientConnection) : Connection()
+    /**
+     * A server connection
+     */
+    public data class Server(public var value: ServerConnection) : Connection()
+
+    /**
+     * Return the TLS-encoded transport parameters for the session's peer.
+     *
+     * See [ConnectionCommon.quicTransportParameters] for more details.
+     */
+    public open fun quicTransportParameters(): List<UByte>? =
+        when (this) {
+            is Client -> {
+                val (conn) = this as Client
+                conn.quicTransportParameters()
+            }
+            is Server -> {
+                val (conn1) = this as Server
+                conn1.quicTransportParameters()
+            }
         }
 
-    /** Whether traffic keys have been passed to the QUIC implementation. */
-    internal var returnedTrafficKeys: Boolean = false
-    internal var version: Version = Version.default()
-    internal fun writeHs(buf: MutableList<UByte>): KeyChange? {
-        check(!closed)
-        while (hsQueue.isNotEmpty()) {
-            buf.addAll(hsQueue.removeFirst().bytes)
-            if (hsQueue.firstOrNull()?.mustEncrypt == true && hsSecrets != null) break
+    /**
+     * Compute the keys for encrypting/decrypting 0-RTT packets, if available
+     */
+    public open fun zeroRttKeys(): DirectionalKeys? =
+        when (this) {
+            is Client -> {
+                val (conn) = this as Client
+                conn.zeroRttKeys()
+            }
+            is Server -> {
+                val (conn1) = this as Server
+                conn1.zeroRttKeys()
+            }
         }
-        val handshake = ownedHandshake
-        ownedHandshake = null
-        if (handshake != null) return handshake.use { KeyChange.Handshake(Keys.new(it)) }
-        val traffic = ownedTraffic
-        ownedTraffic = null
-        if (traffic != null) {
-            var transferred = false
-            try {
-                if (!returnedTrafficKeys) {
-                    returnedTrafficKeys = true
-                    val keys = Keys.new(traffic)
-                    try {
-                        traffic.update()
-                        val change = KeyChange.OneRtt(keys, traffic)
-                        transferred = true
-                        return change
-                    } catch (error: Throwable) {
-                        keys.close()
-                        throw error
+
+    /**
+     * Consume unencrypted TLS handshake data.
+     *
+     * Handshake data obtained from separate encryption levels should be supplied in separate calls.
+     */
+    public open fun readHs(plaintext: List<UByte>): Result<Unit, Error> =
+        when (this) {
+            is Client -> {
+                val (conn) = this as Client
+                conn.readHs(plaintext)
+            }
+            is Server -> {
+                val (conn1) = this as Server
+                conn1.readHs(plaintext)
+            }
+        }
+
+    /**
+     * Emit unencrypted TLS handshake data.
+     *
+     * When this returns `Some(_)`, the new keys must be used for future handshake data.
+     */
+    public open fun writeHs(buf: MutableList<UByte>): KeyChange? =
+        when (this) {
+            is Client -> {
+                val (conn) = this as Client
+                conn.writeHs(buf)
+            }
+            is Server -> {
+                val (conn1) = this as Server
+                conn1.writeHs(buf)
+            }
+        }
+
+    /**
+     * Emit the TLS description code of a fatal alert, if one has arisen.
+     *
+     * Check after `readHs` returns `Err(_)`.
+     */
+    public open fun alert(): AlertDescription? =
+        when (this) {
+            is Client -> {
+                val (conn) = this as Client
+                conn.alert()
+            }
+            is Server -> {
+                val (conn1) = this as Server
+                conn1.alert()
+            }
+        }
+
+    /**
+     * Derives key material from the agreed connection secrets.
+     *
+     * This function fills in `output` with `output.len()` bytes of key
+     * material derived from the master session secret using `label`
+     * and `context` for diversification. Ownership of the buffer is taken
+     * by the function and returned via the Ok result to ensure no key
+     * material leaks if the function fails.
+     *
+     * See RFC5705 for more details on what this does and is for.
+     *
+     * For TLS1.3 connections, this function does not use the
+     * "early" exporter at any point.
+     *
+     * This function fails if called prior to the handshake completing;
+     * check with [CommonState.isHandshaking] first.
+     */
+    public open fun <T : AsMut<List<UByte>>> exportKeyingMaterial(output: T, label: List<UByte>, context: List<UByte>?): Result<T, Error> =
+        when (this) {
+            is Client -> {
+                val (conn) = this as Client
+                conn.core.exportKeyingMaterial(output, label, context)
+            }
+            is Server -> {
+                val (conn1) = this as Server
+                conn1.core.exportKeyingMaterial(output, label, context)
+            }
+        }
+
+    public open fun deref(): CommonState =
+        when (this) {
+            is Client -> {
+                val (conn) = this as Client
+                conn.core.commonState
+            }
+            is Server -> {
+                val (conn1) = this as Server
+                conn1.core.commonState
+            }
+        }
+
+    public open fun derefMut(): CommonState =
+        when (this) {
+            is Client -> {
+                val (conn) = this as Client
+                conn.core.commonState
+            }
+            is Server -> {
+                val (conn1) = this as Server
+                conn1.core.commonState
+            }
+        }
+
+    public companion object {
+        public fun from(c: ClientConnection): Connection = Connection.Client(c)
+
+        public fun from(c: ServerConnection): Connection = Connection.Server(c)
+    }
+}
+
+/**
+ * A QUIC client connection.
+ */
+public open class ClientConnection internal constructor(
+    innerCtorArg: ConnectionCommon<ClientConnectionData>,
+) {
+    public var inner: ConnectionCommon<ClientConnectionData> = innerCtorArg
+        internal set
+
+    /**
+     * Returns True if the server signalled it will process early data.
+     *
+     * If you sent early data and this returns false at the end of the
+     * handshake then the server will not process the data.  This
+     * is not an error, but you may wish to resend the data.
+     */
+    public open fun isEarlyDataAccepted(): Boolean = this.inner.core.isEarlyDataAccepted()
+
+    /**
+     * Returns the number of TLS1.3 tickets that have been received.
+     */
+    public open fun tls13TicketsReceived(): UInt = this.inner.tls13TicketsReceived
+
+    public open fun deref(): ConnectionCommon<ClientConnectionData> = this.inner
+
+    public open fun derefMut(): ConnectionCommon<ClientConnectionData> = this.inner
+
+    public open fun fmt(f: StringBuilder) {
+        DebugStruct(f, "quic::ClientConnection").finish()
+    }
+
+    public companion object {
+        public operator fun invoke(
+            inner: ConnectionCommon<ClientConnectionData>,
+        ): ClientConnection = ClientConnection(
+            innerCtorArg = inner,
+        )
+
+        /**
+         * Make a new QUIC ClientConnection.
+         *
+         * This differs from `ClientConnection.new()` in that it takes an extra `params` argument,
+         * which contains the TLS-encoded transport parameters to send.
+         */
+        public fun new(config: ClientConfig, quicVersion: Version, name: ServerName, params: List<UByte>): Result<ClientConnection, Error> = ClientConnection.newWithAlpn(config.clone(), quicVersion, name, params, config.alpnProtocols.clone())
+
+        /**
+         * Make a new QUIC ClientConnection with custom ALPN protocols.
+         */
+        public fun newWithAlpn(config: ClientConfig, quicVersion: Version, name: ServerName, params: List<UByte>, alpnProtocols: List<List<UByte>>): Result<ClientConnection, Error> {
+            if (!config.supportsVersion(ProtocolVersion.Tlsv13)) {
+                return Result.Err<ClientConnection, Error>(Error.General("TLS 1.3 support is required for QUIC".into()))
+            }
+            if (!config.supportsProtocol(Protocol.Quic)) {
+                return Result.Err<ClientConnection, Error>(Error.General("at least one ciphersuite must support QUIC".into()))
+            }
+            val exts =
+                ClientExtensionsInput.fromAlpn(alpnProtocols).copy(transportParameters = when (quicVersion) {
+                    Version.V1Draft -> TransportParameters.QuicDraft(Payload.new(params))
+                    Version.V1, Version.V2 -> TransportParameters.Quic(Payload.new(params))
+                })
+            var inner = when (val tryResult = ConnectionCore.forClient(config, name, exts, Protocol.Quic)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<ClientConnection, Error>(tryResult.errValue()) }
+            inner.commonState.quic.version = quicVersion
+            return Result.Ok<ClientConnection, Error>(ClientConnection(inner = inner.into()))
+        }
+    }
+}
+
+/**
+ * A QUIC server connection.
+ */
+public open class ServerConnection internal constructor(
+    innerCtorArg: ConnectionCommon<ServerConnectionData>,
+) {
+    public var inner: ConnectionCommon<ServerConnectionData> = innerCtorArg
+        internal set
+
+    /**
+     * Explicitly discard early data, notifying the client
+     *
+     * Useful if invariants encoded in `receivedResumptionData()` cannot be respected.
+     *
+     * Must be called while `isHandshaking` is true.
+     */
+    public open fun rejectEarlyData() {
+        this.inner.core.rejectEarlyData()
+    }
+
+    /**
+     * Retrieves the server name, if any, used to select the certificate and
+     * private key.
+     *
+     * This returns `None` until some time after the client's server name indication
+     * (SNI) extension value is processed during the handshake. It will never be
+     * `None` when the connection is ready to send or process application data,
+     * unless the client does not support SNI.
+     *
+     * This is useful for application protocols that need to enforce that the
+     * server name matches an application layer protocol hostname. For
+     * example, HTTP/1.1 servers commonly expect the `Host:` header field of
+     * every request on a connection to match the hostname in the SNI extension
+     * when the client provides the SNI extension.
+     *
+     * The server name is also used to match sessions during session resumption.
+     */
+    public open fun serverName(): String? = this.inner.core.getSniStr()
+
+    public open fun deref(): ConnectionCommon<ServerConnectionData> = this.inner
+
+    public open fun derefMut(): ConnectionCommon<ServerConnectionData> = this.inner
+
+    public open fun fmt(f: StringBuilder) {
+        DebugStruct(f, "quic::ServerConnection").finish()
+    }
+
+    public companion object {
+        public operator fun invoke(
+            inner: ConnectionCommon<ServerConnectionData>,
+        ): ServerConnection = ServerConnection(
+            innerCtorArg = inner,
+        )
+
+        /**
+         * Make a new QUIC ServerConnection.
+         *
+         * This differs from `ServerConnection.new()` in that it takes an extra `params` argument,
+         * which contains the TLS-encoded transport parameters to send.
+         */
+        public fun new(config: ServerConfig, quicVersion: Version, params: List<UByte>): Result<ServerConnection, Error> {
+            if (!config.supportsVersion(ProtocolVersion.Tlsv13)) {
+                return Result.Err<ServerConnection, Error>(Error.General("TLS 1.3 support is required for QUIC".into()))
+            }
+            if (!config.supportsProtocol(Protocol.Quic)) {
+                return Result.Err<ServerConnection, Error>(Error.General("at least one ciphersuite must support QUIC".into()))
+            }
+            if (config.maxEarlyDataSize != 0u && config.maxEarlyDataSize != 0xffffffffu) {
+                return Result.Err<ServerConnection, Error>(Error.General("QUIC sessions must set a max early data of 0 or 2^32-1".into()))
+            }
+            val exts =
+                ServerExtensionsInput(transportParameters = when (quicVersion) {
+                    Version.V1Draft -> TransportParameters.QuicDraft(Payload.new(params))
+                    Version.V1, Version.V2 -> TransportParameters.Quic(Payload.new(params))
+                })
+            val core = when (val tryResult = ConnectionCore.forServer(config, exts)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<ServerConnection, Error>(tryResult.errValue()) }
+            core.commonState.protocol = Protocol.Quic
+            core.commonState.quic.version = quicVersion
+            return Result.Ok<ServerConnection, Error>(ServerConnection(inner = core.into()))
+        }
+    }
+}
+
+/**
+ * A shared interface for QUIC connections.
+ */
+public open class ConnectionCommon<Data>(
+    public var core: ConnectionCore<Data>,
+    public var deframerBuffer: DeframerVecBuffer,
+    public var sendablePlaintext: ChunkVecBuffer,
+) {
+    /**
+     * Return the TLS-encoded transport parameters for the session's peer.
+     *
+     * While the transport parameters are technically available prior to the
+     * completion of the handshake, they cannot be fully trusted until the
+     * handshake completes, and reliance on them should be minimized.
+     * However, any tampering with the parameters will cause the handshake
+     * to fail.
+     */
+    public open fun quicTransportParameters(): List<UByte>? = this.core.commonState.quic.params?.let({ v -> v.asRef() })
+
+    /**
+     * Compute the keys for encrypting/decrypting 0-RTT packets, if available
+     */
+    public open fun zeroRttKeys(): DirectionalKeys? {
+        val suite = (this.core.commonState.suite.andThen({ suite -> suite.tls13() }) ?: return null)
+        return DirectionalKeys.new(suite, (suite.quic ?: return null), (this.core.commonState.quic.earlySecret ?: return null), this.core.commonState.quic.version)
+    }
+
+    /**
+     * Consume unencrypted TLS handshake data.
+     *
+     * Handshake data obtained from separate encryption levels should be supplied in separate calls.
+     */
+    public open fun readHs(plaintext: List<UByte>): Result<Unit, Error> {
+        val range = this.deframerBuffer.extend(plaintext)
+        this.core.hsDeframer.inputMessage(InboundPlainMessage(typ = ContentType.Handshake, version = ProtocolVersion.Tlsv13, payload = this.deframerBuffer.filled()[range.clone()]), Locator.new(this.deframerBuffer.filled()), range.end)
+        when (val tryResult = this.core.hsDeframer.coalesce(this.deframerBuffer.filledMut())) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+        when (val tryResult = this.core.processNewPackets(this.deframerBuffer, this.sendablePlaintext)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+        return Result.Ok<Unit, Error>(Unit)
+    }
+
+    /**
+     * Emit unencrypted TLS handshake data.
+     *
+     * When this returns `Some(_)`, the new keys must be used for future handshake data.
+     */
+    public open fun writeHs(buf: MutableList<UByte>): KeyChange? = this.core.commonState.quic.writeHs(buf)
+
+    /**
+     * Emit the TLS description code of a fatal alert, if one has arisen.
+     *
+     * Check after `readHs` returns `Err(_)`.
+     */
+    public open fun alert(): AlertDescription? = this.core.commonState.quic.alert
+
+    public open fun deref(): CommonState = this.core.commonState
+
+    public open fun derefMut(): CommonState = this.core.commonState
+
+    public companion object {
+        public fun <Data> from(core: ConnectionCore<Data>): ConnectionCommon<Data> = ConnectionCommon(core = core, deframerBuffer = DeframerVecBuffer.default(), sendablePlaintext = ChunkVecBuffer.new(DEFAULT_BUFFER_LIMIT))
+    }
+}
+
+public open class Quic internal constructor(
+    /**
+     * QUIC transport parameters received from the peer during the handshake
+     */
+    public var params: List<UByte>?,
+    public var alert: AlertDescription?,
+    hsQueueCtorArg: VecDeque<Pair<Boolean, List<UByte>>, Global>,
+    public var earlySecret: OkmBlock?,
+    public var hsSecrets: Secrets?,
+    public var trafficSecrets: Secrets?,
+    /**
+     * Whether keys derived from trafficSecrets have been passed to the QUIC implementation
+     */
+    public var returnedTrafficKeys: Boolean,
+    public var version: Version,
+) {
+    public var hsQueue: VecDeque<Pair<Boolean, List<UByte>>, Global> = hsQueueCtorArg
+        internal set
+
+    public open fun writeHs(buf: MutableList<UByte>): KeyChange? {
+        while (true) {
+            val matchVal = this.hsQueue.removeFirstOrNull()
+            if (matchVal == null) break
+            val msg = matchVal.second
+            buf.addAll(msg)
+            run {
+                val matchVal1 = this.hsQueue.front()
+                if (matchVal1 != null && matchVal1.first == true) {
+                    if (this.hsSecrets != null) {
+                        // Allow the caller to switch keys before proceeding.
+                        break
                     }
                 }
-            } finally {
-                if (!transferred) traffic.close()
+            }
+        }
+        when (val matchVal2 = this.hsSecrets.also { this.hsSecrets = null }) {
+            null -> {}
+            else -> {
+                val secrets = matchVal2
+                return KeyChange.Handshake(keys = Keys.new(secrets))
+            }
+        }
+        when (val matchVal3 = this.trafficSecrets.also { this.trafficSecrets = null }) {
+            null -> {}
+            else -> {
+                val secrets1 = matchVal3
+                if (!this.returnedTrafficKeys) {
+                    this.returnedTrafficKeys = true
+                    val keys = Keys.new(secrets1)
+                    secrets1.update()
+                    return KeyChange.OneRtt(keys = keys, next = secrets1)
+                }
             }
         }
         return null
     }
-    override fun close() {
-        if (!closed) {
-            closed = true
-            val early = ownedEarly
-            val handshake = ownedHandshake
-            val traffic = ownedTraffic
-            ownedEarly = null
-            ownedHandshake = null
-            ownedTraffic = null
-            hsQueue.clear()
-            try {
-                early?.close()
-            } finally {
-                try {
-                    handshake?.close()
-                } finally {
-                    traffic?.close()
-                }
-            }
-        }
-    }
-    internal companion object {
-        internal fun default(): Quic = Quic()
+
+    public companion object {
+        public operator fun invoke(
+            params: List<UByte>?,
+            alert: AlertDescription?,
+            hsQueue: VecDeque<Pair<Boolean, List<UByte>>, Global>,
+            earlySecret: OkmBlock?,
+            hsSecrets: Secrets?,
+            trafficSecrets: Secrets?,
+            returnedTrafficKeys: Boolean,
+            version: Version,
+        ): Quic = Quic(
+            params = params,
+            alert = alert,
+            hsQueueCtorArg = hsQueue,
+            earlySecret = earlySecret,
+            hsSecrets = hsSecrets,
+            trafficSecrets = trafficSecrets,
+            returnedTrafficKeys = returnedTrafficKeys,
+            version = version,
+        )
     }
 }
-
-internal data class QueuedHandshake(
-    internal val mustEncrypt: Boolean,
-    internal val bytes: List<UByte>,
-)
 
 /**
  * Secrets used to encrypt/decrypt traffic
  */
-public class Secrets private constructor(
-    client: OkmBlock,
-    server: OkmBlock,
-    internal val suite: Tls13CipherSuite,
-    internal val quic: Algorithm,
-    private val side: Side,
-    internal val version: Version,
-) : AutoCloseable {
-    private val ownedClient = OwnedValue(client)
-    private val ownedServer = OwnedValue(server)
+public open class Secrets(
+    /**
+     * Secret used to encrypt packets transmitted by the client
+     */
+    public var client: OkmBlock,
+    /**
+     * Secret used to encrypt packets transmitted by the server
+     */
+    public var server: OkmBlock,
+    /**
+     * Cipher suite used with these secrets
+     */
+    public var suite: Tls13CipherSuite,
+    public var quic: Algorithm,
+    public var side: Side,
+    public var version: Version,
+) {
+    public open fun clone(): Secrets = Secrets(client, server, suite, quic, side, version)
 
-    /** Secret used to encrypt packets transmitted by the client. */
-    internal var client: OkmBlock get() = ownedClient.value
-        set(value) {
-            ownedClient.value = value
-        }
-
-    /** Secret used to encrypt packets transmitted by the server. */
-    internal var server: OkmBlock get() = ownedServer.value
-        set(value) {
-            ownedServer.value = value
-        }
-    public fun clone(): Secrets {
-        val nextClient = client.clone()
-        val nextServer =
-            try {
-                server.clone()
-            } catch (error: Throwable) {
-                nextClient.close()
-                throw error
-            }
-        return new(nextClient, nextServer, suite, quic, side, version)
-    }
-
-    /** Derive the next set of packet keys. */
-    public fun nextPacketKeys(): PacketKeySet {
+    /**
+     * Derive the next set of packet keys
+     */
+    public open fun nextPacketKeys(): PacketKeySet {
         val keys = PacketKeySet.new(this)
-        try {
-            update()
-            return keys
-        } catch (error: Throwable) {
-            keys.close()
-            throw error
-        }
+        this.update()
+        return keys
     }
-    internal fun update() {
-        client = hkdfExpandLabelBlock(suite.hkdfProvider.expanderForOkm(client), version.keyUpdateLabel(), emptyList())
-        server = hkdfExpandLabelBlock(suite.hkdfProvider.expanderForOkm(server), version.keyUpdateLabel(), emptyList())
+
+    public open fun update() {
+        this.client = hkdfExpandLabelBlock(this.suite.hkdfProvider.expanderForOkm(this.client).asRef(), this.version.keyUpdateLabel(), listOf())
+        this.server = hkdfExpandLabelBlock(this.suite.hkdfProvider.expanderForOkm(this.server).asRef(), this.version.keyUpdateLabel(), listOf())
     }
-    internal fun localRemote(): Pair<OkmBlock, OkmBlock> =
-        when (side) {
-            Side.Client -> Pair(client, server)
-            Side.Server -> Pair(server, client)
+
+    public open fun localRemote(): Pair<OkmBlock, OkmBlock> =
+        when (this.side) {
+            Side.Client -> Pair(this.client, this.server)
+            Side.Server -> Pair(this.server, this.client)
         }
-    public override fun close() {
-        try {
-            ownedClient.close()
-        } finally {
-            ownedServer.close()
-        }
-    }
+
     public companion object {
-        internal fun new(client: OkmBlock, server: OkmBlock, suite: Tls13CipherSuite, quic: Algorithm, side: Side, version: Version): Secrets = Secrets(client, server, suite, quic, side, version)
+        public fun new(client: OkmBlock, server: OkmBlock, suite: Tls13CipherSuite, quic: Algorithm, side: Side, version: Version): Secrets = Secrets(client = client, server = server, suite = suite, quic = quic, side = side, version = version)
     }
 }
 
 /**
  * Keys used to communicate in a single direction
  */
-public class DirectionalKeys(
-    header: HeaderProtectionKey,
-    packet: PacketKey,
-) : AutoCloseable {
-    private val ownedHeader = OwnedValue(header)
-    private val ownedPacket = OwnedValue(packet)
-
-    /** Encrypts or decrypts a packet's headers. */
-    public var header: HeaderProtectionKey get() = ownedHeader.value
-        set(value) {
-            ownedHeader.value = value
-        }
-
-    /** Encrypts or decrypts the payload of a packet. */
-    public var packet: PacketKey get() = ownedPacket.value
-        set(value) {
-            ownedPacket.value = value
-        }
-    public fun takeHeader(): HeaderProtectionKey = ownedHeader.take()
-    public fun takePacket(): PacketKey = ownedPacket.take()
-    public override fun close() {
-        try {
-            ownedHeader.close()
-        } finally {
-            ownedPacket.close()
-        }
-    }
+public open class DirectionalKeys(
+    /**
+     * Encrypts or decrypts a packet's headers
+     */
+    public var header: HeaderProtectionKey,
+    /**
+     * Encrypts or decrypts the payload of a packet
+     */
+    public var packet: PacketKey,
+) {
     public companion object {
-        internal fun new(suite: Tls13CipherSuite, quic: Algorithm, secret: OkmBlock, version: Version): DirectionalKeys {
+        public fun new(suite: Tls13CipherSuite, quic: Algorithm, secret: OkmBlock, version: Version): DirectionalKeys {
             val builder = KeyBuilder.new(secret, version, quic, suite.hkdfProvider)
-            val header = builder.headerProtectionKey()
-            val packet =
-                try {
-                    builder.packetKey()
-                } catch (error: Throwable) {
-                    header.close()
-                    throw error
-                }
-            return DirectionalKeys(header, packet)
+            return DirectionalKeys(header = builder.headerProtectionKey(), packet = builder.packetKey())
         }
     }
 }
@@ -236,19 +560,27 @@ public class DirectionalKeys(
 /**
  * All AEADs we support have 16-byte tags.
  */
-private const val TAG_LEN: Int = 16
+public val TAG_LEN: Int = 16
 
 /**
  * Authentication tag from an AEAD seal operation.
  */
-public class Tag private constructor(
-    private val bytes: ByteArray,
-) {
-    public fun asRef(): ByteSlice = ByteSlice.from(bytes)
+public open class Tag(
+    public var value: UByteArray,
+) : AsRef<List<UByte>> {
+    public var field0: UByteArray
+        get() = value
+        set(v) {
+            value = v
+        }
+
+    public open fun asRef(): List<UByte> = this.value
+
     public companion object {
         public fun from(value: List<UByte>): Tag {
-            require(value.size == TAG_LEN)
-            return Tag(value.map { it.toByte() }.toByteArray())
+            val array = UByteArray(TAG_LEN) { 0u.toUByte() }
+            run { val dstTmp0 = array; val srcTmp0 = value; for (idxTmp0 in srcTmp0.indices) dstTmp0[idxTmp0] = srcTmp0[idxTmp0] }
+            return Tag(array)
         }
     }
 }
@@ -288,17 +620,14 @@ public interface Algorithm {
 /**
  * A QUIC header protection key
  */
-public interface HeaderProtectionKey : AutoCloseable {
-    /** Release owned key material. Closing must be idempotent and later operations rejected. */
-    public override fun close()
-
+public interface HeaderProtectionKey {
     /**
      * Adds QUIC Header Protection.
      *
      * `sample` must contain the sample of encrypted payload; see
      * [Header Protection Sample].
      *
-     * `first` must be a one-byte writable view referencing the first byte of the header, referred to as
+     * `first` must reference the first byte of the header, referred to as
      * `packet[0]` in [Header Protection Application].
      *
      * `packetNumber` must reference the Packet Number field; this is
@@ -314,7 +643,7 @@ public interface HeaderProtectionKey : AutoCloseable {
      * [Header Protection Sample]: https://datatracker.ietf.org/doc/html/rfc9001#section-5.4.2
      * [Packet Number Encoding and Decoding]: https://datatracker.ietf.org/doc/html/rfc9000#section-17.1
      */
-    public fun encryptInPlace(sample: List<UByte>, first: MutableByteSlice, packetNumber: MutableByteSlice): Result<Unit>
+    public fun encryptInPlace(sample: List<UByte>, first: RustMutableReference<UByte>, packetNumber: MutableList<UByte>): Result<Unit, Error>
 
     /**
      * Removes QUIC Header Protection.
@@ -322,7 +651,7 @@ public interface HeaderProtectionKey : AutoCloseable {
      * `sample` must contain the sample of encrypted payload; see
      * [Header Protection Sample].
      *
-     * `first` must be a one-byte writable view referencing the first byte of the header, referred to as
+     * `first` must reference the first byte of the header, referred to as
      * `packet[0]` in [Header Protection Application].
      *
      * `packetNumber` must reference the Packet Number field; this is
@@ -339,7 +668,7 @@ public interface HeaderProtectionKey : AutoCloseable {
      * [Header Protection Sample]: https://datatracker.ietf.org/doc/html/rfc9001#section-5.4.2
      * [Packet Number Encoding and Decoding]: https://datatracker.ietf.org/doc/html/rfc9000#section-17.1
      */
-    public fun decryptInPlace(sample: List<UByte>, first: MutableByteSlice, packetNumber: MutableByteSlice): Result<Unit>
+    public fun decryptInPlace(sample: List<UByte>, first: RustMutableReference<UByte>, packetNumber: MutableList<UByte>): Result<Unit, Error>
 
     /**
      * Expected sample length for the key's algorithm
@@ -350,10 +679,7 @@ public interface HeaderProtectionKey : AutoCloseable {
 /**
  * Keys to encrypt or decrypt the payload of a packet
  */
-public interface PacketKey : AutoCloseable {
-    /** Release owned key material. Closing must be idempotent and later operations rejected. */
-    public override fun close()
-
+public interface PacketKey {
     /**
      * Encrypt a QUIC packet
      *
@@ -363,7 +689,7 @@ public interface PacketKey : AutoCloseable {
      *
      * Fails if and only if the payload is longer than allowed by the cipher suite's AEAD algorithm.
      */
-    public fun encryptInPlace(packetNumber: ULong, header: List<UByte>, payload: MutableByteSlice): Result<Tag>
+    public fun encryptInPlace(packetNumber: ULong, header: List<UByte>, payload: MutableList<UByte>): Result<Tag, Error>
 
     /**
      * Encrypts a multipath QUIC packet
@@ -376,7 +702,7 @@ public interface PacketKey : AutoCloseable {
      *
      * See <https://www.ietf.org/archive/id/draft-ietf-quic-multipath-11.html#name-nonce-calculation>.
      */
-    public fun encryptInPlaceForPath(pathId: UInt, packetNumber: ULong, header: List<UByte>, payload: MutableByteSlice): Result<Tag> = Result.failure(Error.EncryptError)
+    public fun encryptInPlaceForPath(pathId: UInt, packetNumber: ULong, header: List<UByte>, payload: MutableList<UByte>): Result<Tag, Error> = Result.Err<Tag, Error>(Error.EncryptError)
 
     /**
      * Decrypt a QUIC packet
@@ -384,10 +710,10 @@ public interface PacketKey : AutoCloseable {
      * Takes the packet `header`, which is used as the additional authenticated data, and the
      * `payload`, which includes the authentication tag.
      *
-     * If the result is successful, the decrypted payload can be found in `payload`, up to the
+     * If the return value is `Ok`, the decrypted payload can be found in `payload`, up to the
      * length found in the return value.
      */
-    public fun decryptInPlace(packetNumber: ULong, header: List<UByte>, payload: MutableByteSlice): Result<ByteSlice>
+    public fun decryptInPlace(packetNumber: ULong, header: List<UByte>, payload: MutableList<UByte>): Result<List<UByte>, Error>
 
     /**
      * Decrypt a multipath QUIC packet
@@ -396,12 +722,12 @@ public interface PacketKey : AutoCloseable {
      * the additional authenticated data; and the `payload`. The authentication tag is returned if
      * encryption succeeds.
      *
-     * If the result is successful, the decrypted payload can be found in `payload`, up to the
+     * If the return value is `Ok`, the decrypted payload can be found in `payload`, up to the
      * length found in the return value.
      *
      * See <https://www.ietf.org/archive/id/draft-ietf-quic-multipath-11.html#name-nonce-calculation>.
      */
-    public fun decryptInPlaceForPath(pathId: UInt, packetNumber: ULong, header: List<UByte>, payload: MutableByteSlice): Result<ByteSlice> = Result.failure(Error.DecryptError)
+    public fun decryptInPlaceForPath(pathId: UInt, packetNumber: ULong, header: List<UByte>, payload: MutableList<UByte>): Result<List<UByte>, Error> = Result.Err<List<UByte>, Error>(Error.DecryptError)
 
     /**
      * Tag length for the underlying AEAD algorithm
@@ -436,85 +762,57 @@ public interface PacketKey : AutoCloseable {
 /**
  * Packet protection keys for bidirectional 1-RTT communication
  */
-public class PacketKeySet(
-    local: PacketKey,
-    remote: PacketKey,
-) : AutoCloseable {
-    private val ownedLocal = OwnedValue(local)
-    private val ownedRemote = OwnedValue(remote)
-
-    /** Encrypts outgoing packets. */
-    public var local: PacketKey get() = ownedLocal.value
-        set(value) {
-            ownedLocal.value = value
-        }
-
-    /** Decrypts incoming packets. */
-    public var remote: PacketKey get() = ownedRemote.value
-        set(value) {
-            ownedRemote.value = value
-        }
-    public fun takeLocal(): PacketKey = ownedLocal.take()
-    public fun takeRemote(): PacketKey = ownedRemote.take()
-    public override fun close() {
-        try {
-            ownedLocal.close()
-        } finally {
-            ownedRemote.close()
-        }
-    }
+public open class PacketKeySet(
+    /**
+     * Encrypts outgoing packets
+     */
+    public var local: PacketKey,
+    /**
+     * Decrypts incoming packets
+     */
+    public var remote: PacketKey,
+) {
     public companion object {
-        internal fun new(secrets: Secrets): PacketKeySet {
+        public fun new(secrets: Secrets): PacketKeySet {
             val (local, remote) = secrets.localRemote()
-            val localKey = KeyBuilder.new(local, secrets.version, secrets.quic, secrets.suite.hkdfProvider).packetKey()
-            val remoteKey =
-                try {
-                    KeyBuilder.new(remote, secrets.version, secrets.quic, secrets.suite.hkdfProvider).packetKey()
-                } catch (error: Throwable) {
-                    localKey.close()
-                    throw error
-                }
-            return PacketKeySet(localKey, remoteKey)
+            val (version, alg, hkdf) = Triple(secrets.version, secrets.quic, secrets.suite.hkdfProvider)
+            return PacketKeySet(local = KeyBuilder.new(local, version, alg, hkdf).packetKey(), remote = KeyBuilder.new(remote, version, alg, hkdf).packetKey())
         }
     }
 }
 
-internal class KeyBuilder private constructor(
-    private val expander: HkdfExpander,
-    private val version: Version,
-    private val alg: Algorithm,
+public open class KeyBuilder(
+    public var expander: HkdfExpander,
+    public var version: Version,
+    public var alg: Algorithm,
 ) {
-    /** Derive packet keys. */
-    internal fun packetKey(): PacketKey {
-        val key = hkdfExpandLabelAeadKey(expander, alg.aeadKeyLen(), version.packetKeyLabel(), emptyList())
-        try {
-            val iv = Iv.copy(hkdfExpandLabel(expander, version.packetIvLabel(), emptyList(), NONCE_LEN).map { it.toUByte() })
-            return alg.packetKey(key, iv)
-        } catch (error: Throwable) {
-            key.close()
-            throw error
-        }
+    /**
+     * Derive packet keys
+     */
+    public open fun packetKey(): PacketKey {
+        val aeadKeyLen = this.alg.aeadKeyLen()
+        val packetKey = hkdfExpandLabelAeadKey(this.expander.asRef(), aeadKeyLen, this.version.packetKeyLabel(), listOf())
+        val packetIv = hkdfExpandLabel(this.expander.asRef(), this.version.packetIvLabel(), listOf())
+        return this.alg.packetKey(packetKey, packetIv)
     }
 
-    /** Derive header protection keys. */
-    internal fun headerProtectionKey(): HeaderProtectionKey {
-        val key = hkdfExpandLabelAeadKey(expander, alg.aeadKeyLen(), version.headerKeyLabel(), emptyList())
-        try {
-            return alg.headerProtectionKey(key)
-        } catch (error: Throwable) {
-            key.close()
-            throw error
-        }
+    /**
+     * Derive header protection keys
+     */
+    public open fun headerProtectionKey(): HeaderProtectionKey {
+        val headerKey = hkdfExpandLabelAeadKey(this.expander.asRef(), this.alg.aeadKeyLen(), this.version.headerKeyLabel(), listOf())
+        return this.alg.headerProtectionKey(headerKey)
     }
-    internal companion object {
-        internal fun new(secret: OkmBlock, version: Version, alg: Algorithm, hkdf: Hkdf): KeyBuilder = KeyBuilder(hkdf.expanderForOkm(secret), version, alg)
+
+    public companion object {
+        public fun new(secret: OkmBlock, version: Version, alg: Algorithm, hkdf: Hkdf): KeyBuilder = KeyBuilder(expander = hkdf.expanderForOkm(secret), version = version, alg = alg)
     }
 }
 
 /**
  * Produces QUIC initial keys from a TLS 1.3 ciphersuite and a QUIC key generation algorithm.
  */
-public data class Suite(
+public open class Suite(
     /**
      * The TLS 1.3 ciphersuite used to derive keys.
      */
@@ -524,67 +822,45 @@ public data class Suite(
      */
     public var quic: Algorithm,
 ) {
+    public open fun clone(): Suite = Suite(suite, quic)
+
     /**
      * Produce a set of initial keys given the connection ID, side and version
      */
-    public fun keys(clientDstConnectionId: List<UByte>, side: Side, version: Version): Keys = Keys.initial(version, this.suite, this.quic, clientDstConnectionId, side)
+    public open fun keys(clientDstConnectionId: List<UByte>, side: Side, version: Version): Keys = Keys.initial(version, this.suite, this.quic, clientDstConnectionId, side)
+
+    public companion object
 }
 
 /**
  * Complete set of keys used to communicate with the peer
  */
-public class Keys(
-    local: DirectionalKeys,
-    remote: DirectionalKeys,
-) : AutoCloseable {
-    private val ownedLocal = OwnedValue(local)
-    private val ownedRemote = OwnedValue(remote)
-
-    /** Encrypts outgoing packets. */
-    public var local: DirectionalKeys get() = ownedLocal.value
-        set(value) {
-            ownedLocal.value = value
-        }
-
-    /** Decrypts incoming packets. */
-    public var remote: DirectionalKeys get() = ownedRemote.value
-        set(value) {
-            ownedRemote.value = value
-        }
-    public fun takeLocal(): DirectionalKeys = ownedLocal.take()
-    public fun takeRemote(): DirectionalKeys = ownedRemote.take()
-    public override fun close() {
-        try {
-            ownedLocal.close()
-        } finally {
-            ownedRemote.close()
-        }
-    }
+public open class Keys(
+    /**
+     * Encrypts outgoing packets
+     */
+    public var local: DirectionalKeys,
+    /**
+     * Decrypts incoming packets
+     */
+    public var remote: DirectionalKeys,
+) {
     public companion object {
-        /** Construct keys for use with initial packets. */
+        /**
+         * Construct keys for use with initial packets
+         */
         public fun initial(version: Version, suite: Tls13CipherSuite, quic: Algorithm, clientDstConnectionId: List<UByte>, side: Side): Keys {
-            val hsSecret = suite.hkdfProvider.extractFromSecret(version.initialSalt(), clientDstConnectionId)
-            val client = hkdfExpandLabelBlock(hsSecret, "client in".map { it.code.toUByte() }, emptyList())
-            val server =
-                try {
-                    hkdfExpandLabelBlock(hsSecret, "server in".map { it.code.toUByte() }, emptyList())
-                } catch (error: Throwable) {
-                    client.close()
-                    throw error
-                }
-            return Secrets.new(client, server, suite, quic, side, version).use { new(it) }
+            val CLIENT_LABEL: List<UByte> = "client in".encodeToByteArray().map { it.toUByte() }
+            val SERVER_LABEL: List<UByte> = "server in".encodeToByteArray().map { it.toUByte() }
+            val salt = version.initialSalt()
+            val hsSecret = suite.hkdfProvider.extractFromSecret(salt, clientDstConnectionId)
+            val secrets = Secrets(version = version, client = hkdfExpandLabelBlock(hsSecret.asRef(), CLIENT_LABEL, listOf()), server = hkdfExpandLabelBlock(hsSecret.asRef(), SERVER_LABEL, listOf()), suite = suite, quic = quic, side = side)
+            return Keys.new(secrets)
         }
-        internal fun new(secrets: Secrets): Keys {
+
+        public fun new(secrets: Secrets): Keys {
             val (local, remote) = secrets.localRemote()
-            val localKeys = DirectionalKeys.new(secrets.suite, secrets.quic, local, secrets.version)
-            val remoteKeys =
-                try {
-                    DirectionalKeys.new(secrets.suite, secrets.quic, remote, secrets.version)
-                } catch (error: Throwable) {
-                    localKeys.close()
-                    throw error
-                }
-            return Keys(localKeys, remoteKeys)
+            return Keys(local = DirectionalKeys.new(secrets.suite, secrets.quic, local, secrets.version), remote = DirectionalKeys.new(secrets.suite, secrets.quic, remote, secrets.version))
         }
     }
 }
@@ -604,49 +880,15 @@ public class Keys(
  * update keys can be obtained from the [Secrets] returned in [KeyChange.OneRtt]. Note that
  * only packet keys are updated by key updates; header protection keys remain the same.
  */
-public sealed class KeyChange : AutoCloseable {
-    public abstract override fun close()
-
-    /** Keys for the handshake space. */
-    public class Handshake(
-        keys: Keys,
-    ) : KeyChange() {
-        private val ownedKeys = OwnedValue(keys)
-        public var keys: Keys get() = ownedKeys.value
-            set(value) {
-                ownedKeys.value = value
-            }
-        public fun takeKeys(): Keys = ownedKeys.take()
-        public override fun close() {
-            ownedKeys.close()
-        }
-    }
-
-    /** Keys for 1-RTT data. */
-    public class OneRtt(
-        keys: Keys,
-        next: Secrets,
-    ) : KeyChange() {
-        private val ownedKeys = OwnedValue(keys)
-        private val ownedNext = OwnedValue(next)
-        public var keys: Keys get() = ownedKeys.value
-            set(value) {
-                ownedKeys.value = value
-            }
-        public var next: Secrets get() = ownedNext.value
-            set(value) {
-                ownedNext.value = value
-            }
-        public fun takeKeys(): Keys = ownedKeys.take()
-        public fun takeNext(): Secrets = ownedNext.take()
-        public override fun close() {
-            try {
-                ownedKeys.close()
-            } finally {
-                ownedNext.close()
-            }
-        }
-    }
+public sealed class KeyChange {
+    /**
+     * Keys for the handshake space
+     */
+    public data class Handshake(public var keys: Keys) : KeyChange()
+    /**
+     * Keys for 1-RTT data
+     */
+    public data class OneRtt(public var keys: Keys, public var next: Secrets) : KeyChange()
 }
 
 /**
@@ -654,96 +896,80 @@ public sealed class KeyChange : AutoCloseable {
  *
  * Governs version-specific behavior in the TLS layer
  */
-public enum class Version {
+public sealed class Version {
     /**
      * Draft versions 29, 30, 31 and 32
      */
-    V1Draft,
-
+    public data object V1Draft : Version()
     /**
      * First stable RFC
      */
-    V1,
-
+    public data object V1 : Version()
     /**
      * Anti-ossification variant of V1
      */
-    V2,
+    public data object V2 : Version()
 
-    ;
-
-    public companion object {
-        public fun default(): Version = V1
-    }
-
-    internal fun initialSalt(): List<UByte> =
+    private fun kmDiscriminant(): Int =
         when (this) {
-            Version.V1Draft -> listOf<UByte>(0xafu, 0xbfu, 0xecu, 0x28u, 0x99u, 0x93u, 0xd2u, 0x4cu, 0x9eu, 0x97u, 0x86u, 0xf1u, 0x9cu, 0x61u, 0x11u, 0xe0u, 0x43u, 0x90u, 0xa8u, 0x99u)
-            Version.V1 -> listOf<UByte>(0x38u, 0x76u, 0x2cu, 0xf7u, 0xf5u, 0x59u, 0x34u, 0xb3u, 0x4du, 0x17u, 0x9au, 0xe6u, 0xa4u, 0xc8u, 0x0cu, 0xadu, 0xccu, 0xbbu, 0x7fu, 0x0au)
-            Version.V2 -> listOf<UByte>(0x0du, 0xedu, 0xe3u, 0xdeu, 0xf7u, 0x00u, 0xa6u, 0xdbu, 0x81u, 0x93u, 0x81u, 0xbeu, 0x6eu, 0x26u, 0x9du, 0xcbu, 0xf9u, 0xbdu, 0x2eu, 0xd9u)
+        V1Draft -> 0
+        V1 -> 1
+        V2 -> 2
+        }
+
+    public fun toByte(): Byte = kmDiscriminant().toByte()
+
+    public fun toUByte(): UByte = kmDiscriminant().toUByte()
+
+    public fun toShort(): Short = kmDiscriminant().toShort()
+
+    public fun toUShort(): UShort = kmDiscriminant().toUShort()
+
+    public fun toInt(): Int = kmDiscriminant()
+
+    public fun toUInt(): UInt = kmDiscriminant().toUInt()
+
+    public fun toLong(): Long = kmDiscriminant().toLong()
+
+    public fun toULong(): ULong = kmDiscriminant().toULong()
+
+    public open fun initialSalt(): UByteArray =
+        when (this) {
+            Version.V1Draft -> listOf(0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61, 0x11, 0xe0, 0x43, 0x90, 0xa8, 0x99)
+            Version.V1 -> listOf(0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a)
+            Version.V2 -> listOf(0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9)
         }
 
     /**
      * Key derivation label for packet keys.
      */
-    internal fun packetKeyLabel(): List<UByte> =
+    public open fun packetKeyLabel(): List<UByte> =
         when (this) {
-            Version.V1Draft, Version.V1 -> "quic key".map { it.code.toUByte() }
-            Version.V2 -> "quicv2 key".map { it.code.toUByte() }
+            Version.V1Draft, Version.V1 -> "quic key".encodeToByteArray()
+            Version.V2 -> "quicv2 key".encodeToByteArray()
         }
 
     /**
      * Key derivation label for packet "IV"s.
      */
-    internal fun packetIvLabel(): List<UByte> =
+    public open fun packetIvLabel(): List<UByte> =
         when (this) {
-            Version.V1Draft, Version.V1 -> "quic iv".map { it.code.toUByte() }
-            Version.V2 -> "quicv2 iv".map { it.code.toUByte() }
+            Version.V1Draft, Version.V1 -> "quic iv".encodeToByteArray()
+            Version.V2 -> "quicv2 iv".encodeToByteArray()
         }
 
     /**
      * Key derivation for header keys.
      */
-    internal fun headerKeyLabel(): List<UByte> =
+    public open fun headerKeyLabel(): List<UByte> =
         when (this) {
-            Version.V1Draft, Version.V1 -> "quic hp".map { it.code.toUByte() }
-            Version.V2 -> "quicv2 hp".map { it.code.toUByte() }
+            Version.V1Draft, Version.V1 -> "quic hp".encodeToByteArray()
+            Version.V2 -> "quicv2 hp".encodeToByteArray()
         }
 
-    internal fun keyUpdateLabel(): List<UByte> =
+    public open fun keyUpdateLabel(): List<UByte> =
         when (this) {
-            Version.V1Draft, Version.V1 -> "quic ku".map { it.code.toUByte() }
-            Version.V2 -> "quicv2 ku".map { it.code.toUByte() }
+            Version.V1Draft, Version.V1 -> "quic ku".encodeToByteArray()
+            Version.V2 -> "quicv2 ku".encodeToByteArray()
         }
-}
-
-private class OwnedValue<T : AutoCloseable>(
-    value: T,
-) : AutoCloseable {
-    private var owned: T? = value
-    private var closed = false
-    var value: T
-        get() {
-            check(!closed) { "owned key has been closed" }
-            return checkNotNull(owned) { "owned key has been moved" }
-        }
-        set(value) {
-            check(!closed) { "owned key has been closed" }
-            val previous = owned
-            owned = value
-            if (previous !== value) previous?.close()
-        }
-    fun take(): T {
-        val value = this.value
-        owned = null
-        return value
-    }
-    override fun close() {
-        if (!closed) {
-            closed = true
-            val value = owned
-            owned = null
-            value?.close()
-        }
-    }
 }

@@ -3,8 +3,6 @@
 
 package io.github.kotlinmania.rustls.crypto.hmac
 
-import io.github.kotlinmania.zeroize.zeroize
-
 /**
  * A concrete HMAC implementation, for a single cryptographic hash function.
  *
@@ -31,44 +29,38 @@ public interface Hmac {
 /**
  * A HMAC tag, stored as a value.
  */
-public class Tag private constructor(
-    private val buf: UByteArray,
-    private val used: Int,
-) : AutoCloseable {
-    private var closed = false
-    public fun clone(): Tag {
-        check(!closed) { "tag has been closed" }
-        return Tag(buf.copyOf(), used)
+public open class Tag(
+    public var buf: UByteArray,
+    public var used: Int,
+) : AsRef<List<UByte>>, AutoCloseable {
+    public open fun clone(): Tag = Tag(buf, used)
+
+    override fun close() {
+        this.drop()
     }
 
-    public override fun close() {
+    public open fun drop() {
         this.buf.zeroize()
-        closed = true
     }
 
-    public fun asRef(): List<UByte> {
-        check(!closed) { "tag has been closed" }
-        return this.buf.asList().subList(0, this.used)
-    }
+    public open fun asRef(): List<UByte> = ((this.buf).sliceArray(0 until this.used))
 
     public companion object {
         /**
          * Build a tag by copying a byte slice.
          *
-         * The slice can be up to [Tag.MAX_LEN] bytes in length.
+         * The slice can be up to [Tag.MaxLen] bytes in length.
          */
         public fun new(bytes: List<UByte>): Tag {
-            require(bytes.size <= MAX_LEN) { "HMAC tag exceeds maximum supported length" }
-            val tag = Tag(UByteArray(MAX_LEN), bytes.size)
-            bytes.toUByteArray().copyInto(tag.buf)
+            val tag = Tag(buf = UByteArray((Tag.MAX_LEN).toInt()) { 0u.toUByte() }, used = bytes.size)
+            run { val dstTmp0 = tag.buf; val srcTmp0 = bytes; for (idxTmp0 in srcTmp0.indices) dstTmp0[idxTmp0] = srcTmp0[idxTmp0] }
             return tag
         }
 
         /**
          * Maximum supported HMAC tag size: supports up to SHA512.
          */
-
-        public const val MAX_LEN: Int = 64
+        public val MAX_LEN: Int = 64
     }
 }
 

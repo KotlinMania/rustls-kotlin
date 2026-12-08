@@ -1,40 +1,43 @@
 // port-lint: source rand.rs
+@file:OptIn(ExperimentalUnsignedTypes::class)
+
 package io.github.kotlinmania.rustls.rand
 
+import io.github.kotlinmania.rustlang.core.result.Result
 import io.github.kotlinmania.rustls.crypto.SecureRandom
 
 // The single place where we generate random material for our own use.
 
 /**
- * Make a byte array of the given size containing random material.
+ * Make a [Vec.u8] of the given size containing random material.
  */
-internal fun randomVec(secureRandom: SecureRandom, len: Int): Result<ByteArray> {
-    val v = ByteArray(len)
-    secureRandom.fill(v).getOrElse { return Result.failure(it) }
-    return Result.success(v)
+public fun randomVec(secureRandom: SecureRandom, len: Int): Result<List<UByte>, GetRandomFailed> {
+    val v = MutableList(len) { 0 }
+    when (val tryResult = secureRandom.fill(v)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<List<UByte>, GetRandomFailed>(tryResult.errValue()) }
+    return Result.Ok<List<UByte>, GetRandomFailed>(v)
 }
 
 /**
- * Return a uniformly random [UInt].
+ * Return a uniformly random [u32].
  */
-internal fun randomU32(secureRandom: SecureRandom): Result<UInt> {
-    val buf = ByteArray(4)
-    secureRandom.fill(buf).getOrElse { return Result.failure(it) }
-    return Result.success(buf.fold(0u) { value, byte -> (value shl 8) or byte.toUByte().toUInt() })
+public fun randomU32(secureRandom: SecureRandom): Result<UInt, GetRandomFailed> {
+    val buf = UByteArray(4) { 0u.toUByte() }
+    when (val tryResult = secureRandom.fill(buf)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<UInt, GetRandomFailed>(tryResult.errValue()) }
+    return Result.Ok<UInt, GetRandomFailed>(run { val bytesTmp0 = buf; ((bytesTmp0[0].toUInt() shl 24) or (bytesTmp0[1].toUInt() shl 16) or (bytesTmp0[2].toUInt() shl 8) or bytesTmp0[3].toUInt()) })
 }
 
 /**
- * Return a uniformly random [UShort].
+ * Return a uniformly random [u16].
  */
-internal fun randomU16(secureRandom: SecureRandom): Result<UShort> {
-    val buf = ByteArray(2)
-    secureRandom.fill(buf).getOrElse { return Result.failure(it) }
-    return Result.success((((buf[0].toInt() and 0xff) shl 8) or (buf[1].toInt() and 0xff)).toUShort())
+public fun randomU16(secureRandom: SecureRandom): Result<UShort, GetRandomFailed> {
+    val buf = UByteArray(2) { 0u.toUByte() }
+    when (val tryResult = secureRandom.fill(buf)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<UShort, GetRandomFailed>(tryResult.errValue()) }
+    return Result.Ok<UShort, GetRandomFailed>(run { val bytesTmp1 = buf; ((bytesTmp1[0].toInt() shl 8) or bytesTmp1[1].toInt()).toUShort() })
 }
 
 /**
  * Random material generation failed.
  */
-public class GetRandomFailed : Exception("random material generation failed") {
-    public override fun toString(): String = "GetRandomFailed"
+public open class GetRandomFailed {
+    public companion object
 }

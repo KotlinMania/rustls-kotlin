@@ -1,71 +1,49 @@
 // port-lint: source crypto/aws_lc_rs/pq/hybrid.rs
-@file:OptIn(ExperimentalUnsignedTypes::class)
-
 package io.github.kotlinmania.rustls.crypto.awslcrs.pq.hybrid
 
-import io.github.kotlinmania.rustls.Error
-import io.github.kotlinmania.rustls.PeerMisbehaved
+import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustlang.core.slice.splitAt
+import io.github.kotlinmania.rustlang.core.str.splitAt
 import io.github.kotlinmania.rustls.crypto.ActiveKeyExchange
 import io.github.kotlinmania.rustls.crypto.CompletedKeyExchange
 import io.github.kotlinmania.rustls.crypto.SharedSecret
 import io.github.kotlinmania.rustls.crypto.SupportedKxGroup
+import io.github.kotlinmania.rustls.crypto.awslcrs.pq.INVALID_KEY_SHARE
 import io.github.kotlinmania.rustls.enums.ProtocolVersion
+import io.github.kotlinmania.rustls.error.Error
 import io.github.kotlinmania.rustls.msgs.enums.NamedGroup
 import io.github.kotlinmania.rustls.msgs.ffdhegroups.FfdheGroup
 
 /**
  * A generalization of hybrid key exchange.
  */
-internal class Hybrid(
-    internal val classical: SupportedKxGroup,
-    internal val postQuantum: SupportedKxGroup,
-    internal val name: NamedGroup,
-    internal val layout: Layout,
+public open class Hybrid(
+    public var classical: SupportedKxGroup,
+    public var postQuantum: SupportedKxGroup,
+    public var name: NamedGroup,
+    public var layout: Layout,
 ) : SupportedKxGroup {
-    override fun start(): Result<ActiveKeyExchange> {
-        val classical = this.classical.start().getOrElse { return Result.failure(it) }
-        var postQuantum: ActiveKeyExchange? = null
-        var transferred = false
-        try {
-            val pq = this.postQuantum.start().getOrElse { return Result.failure(it) }
-            postQuantum = pq
-            val combinedPubKey = layout.concat(pq.pubKey(), classical.pubKey())
-            val active = ActiveHybrid(classical, pq, name, layout, combinedPubKey.asUByteArray().asList())
-            transferred = true
-            return Result.success(active)
-        } finally {
-            if (!transferred) {
-                try {
-                    classical.close()
-                } finally {
-                    postQuantum?.close()
-                }
-            }
-        }
+    public override fun start(): Result<ActiveKeyExchange, Error> {
+        val classical = when (val tryResult = this.classical.start()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<ActiveKeyExchange, Error>(tryResult.errValue()) }
+        val postQuantum = when (val tryResult = this.postQuantum.start()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<ActiveKeyExchange, Error>(tryResult.errValue()) }
+        val combinedPubKey = this.layout.concat(postQuantum.pubKey(), classical.pubKey())
+        return Result.Ok<ActiveKeyExchange, Error>(ActiveHybrid(classical = classical, postQuantum = postQuantum, name = this.name, layout = this.layout, combinedPubKey = combinedPubKey))
     }
 
-    override fun startAndComplete(peerPubKey: List<UByte>): Result<CompletedKeyExchange> {
-        val (postQuantumShare, classicalShare) =
-            layout.splitReceivedClientShare(peerPubKey)
-                ?: return Result.failure(Error.PeerMisbehaved(PeerMisbehaved.InvalidKeyShare))
-        val cl = classical.startAndComplete(classicalShare).getOrElse { return Result.failure(it) }
-        try {
-            val pq = postQuantum.startAndComplete(postQuantumShare).getOrElse { return Result.failure(it) }
-            try {
-                val combinedPubKey = layout.concat(pq.pubKey, cl.pubKey)
-                val secret = layout.concat(pq.secret.secretBytes(), cl.secret.secretBytes())
-                return Result.success(CompletedKeyExchange(name, combinedPubKey.asUByteArray().asList(), SharedSecret.fromVecUByte(secret)))
-            } finally {
-                pq.secret.close()
-            }
-        } finally {
-            cl.secret.close()
-        }
+    public override fun startAndComplete(clientShare: List<UByte>): Result<CompletedKeyExchange, Error> {
+        val (postQuantumShare, classicalShare) = when (val tryResult = (this.layout.splitReceivedClientShare(clientShare)?.let { Result.Ok<Pair<List<UByte>, List<UByte>>, Error>(it) } ?: Result.Err<Pair<List<UByte>, List<UByte>>, Error>(INVALID_KEY_SHARE))) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<CompletedKeyExchange, Error>(tryResult.errValue()) }
+        val cl = when (val tryResult = this.classical.startAndComplete(classicalShare)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<CompletedKeyExchange, Error>(tryResult.errValue()) }
+        val pq = when (val tryResult = this.postQuantum.startAndComplete(postQuantumShare)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<CompletedKeyExchange, Error>(tryResult.errValue()) }
+        val combinedPubKey = this.layout.concat(pq.pubKey, cl.pubKey)
+        val secret = this.layout.concat(pq.secret.secretBytes(), cl.secret.secretBytes())
+        return Result.Ok<CompletedKeyExchange, Error>(CompletedKeyExchange(group = this.name, pubKey = combinedPubKey, secret = SharedSecret.from(secret)))
     }
 
-    override fun ffdheGroup(): FfdheGroup? = null
-    override fun name(): NamedGroup = name
-    override fun fips(): Boolean {
+    public override fun ffdheGroup(): FfdheGroup? = null
+
+    public override fun name(): NamedGroup = this.name
+
+    public override fun fips(): Boolean {
         // Behold! The Night Mare: SP800-56C rev 2:
         //
         // "In addition to the currently approved techniques for the generation of the
@@ -80,147 +58,99 @@ internal class Hybrid(
         //
         // But, for now, we follow the SP800-56C logic: the element appearing first is the
         // one that controls approval.
-
-        return if (layout.postQuantumFirst) postQuantum.fips() else classical.fips()
+        return when (this.layout.postQuantumFirst) {
+            true -> this.postQuantum.fips()
+            false -> this.classical.fips()
+        }
     }
-    override fun usableForVersion(version: ProtocolVersion): Boolean = version == ProtocolVersion.Tlsv13
+
+    public override fun usableForVersion(version: ProtocolVersion): Boolean = version == ProtocolVersion.Tlsv13
+
+    public companion object
 }
 
-private class ActiveHybrid(
-    classical: ActiveKeyExchange,
-    postQuantum: ActiveKeyExchange,
-    private val name: NamedGroup,
-    private val layout: Layout,
-    private val combinedPubKey: List<UByte>,
+public open class ActiveHybrid(
+    public var classical: ActiveKeyExchange,
+    public var postQuantum: ActiveKeyExchange,
+    public var name: NamedGroup,
+    public var layout: Layout,
+    public var combinedPubKey: List<UByte>,
 ) : ActiveKeyExchange {
-    private var classical: ActiveKeyExchange? = classical
-    private var postQuantum: ActiveKeyExchange? = postQuantum
-    private var consumed: Boolean = false
-
-    private fun takeComponents(): Pair<ActiveKeyExchange, ActiveKeyExchange> {
-        check(!consumed) { "key exchange already completed" }
-        consumed = true
-        val cl = checkNotNull(classical)
-        val pq = checkNotNull(postQuantum)
-        classical = null
-        postQuantum = null
-        return cl to pq
+    public override fun complete(peerPubKey: List<UByte>): Result<SharedSecret, Error> {
+        val (postQuantumShare, classicalShare) = when (val tryResult = (this.layout.splitReceivedServerShare(peerPubKey)?.let { Result.Ok<Pair<List<UByte>, List<UByte>>, Error>(it) } ?: Result.Err<Pair<List<UByte>, List<UByte>>, Error>(INVALID_KEY_SHARE))) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<SharedSecret, Error>(tryResult.errValue()) }
+        val cl = when (val tryResult = this.classical.complete(classicalShare)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<SharedSecret, Error>(tryResult.errValue()) }
+        val pq = when (val tryResult = this.postQuantum.complete(postQuantumShare)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<SharedSecret, Error>(tryResult.errValue()) }
+        val secret = this.layout.concat(pq.secretBytes(), cl.secretBytes())
+        return Result.Ok<SharedSecret, Error>(SharedSecret.from(secret))
     }
 
-    override fun complete(peerPubKey: List<UByte>): Result<SharedSecret> {
-        val (classical, postQuantum) = takeComponents()
-        try {
-            val (postQuantumShare, classicalShare) =
-                layout.splitReceivedServerShare(peerPubKey)
-                    ?: return Result.failure(Error.PeerMisbehaved(PeerMisbehaved.InvalidKeyShare))
-            val cl = classical.complete(classicalShare).getOrElse { return Result.failure(it) }
-            try {
-                val pq = postQuantum.complete(postQuantumShare).getOrElse { return Result.failure(it) }
-                try {
-                    val secret = layout.concat(pq.secretBytes(), cl.secretBytes())
-                    return Result.success(SharedSecret.fromVecUByte(secret))
-                } finally {
-                    pq.close()
-                }
-            } finally {
-                cl.close()
-            }
-        } finally {
-            try {
-                classical.close()
-            } finally {
-                postQuantum.close()
-            }
-        }
-    }
+    /**
+     * Allow the classical computation to be offered and selected separately.
+     */
+    public override fun hybridComponent(): Pair<NamedGroup, List<UByte>>? = Pair(this.classical.group(), this.classical.pubKey())
 
-    /** Allow the classical computation to be offered and selected separately. */
-    override fun hybridComponent(): Pair<NamedGroup, List<UByte>>? {
-        check(!consumed) { "key exchange already completed" }
-        val cl = checkNotNull(classical)
-        return cl.group() to cl.pubKey()
-    }
+    public override fun completeHybridComponent(peerPubKey: List<UByte>): Result<SharedSecret, Error> = this.classical.complete(peerPubKey)
 
-    override fun completeHybridComponent(peerPubKey: List<UByte>): Result<SharedSecret> {
-        val (classical, postQuantum) = takeComponents()
-        try {
-            return classical.complete(peerPubKey)
-        } finally {
-            try {
-                classical.close()
-            } finally {
-                postQuantum.close()
-            }
-        }
-    }
+    public override fun pubKey(): List<UByte> = this.combinedPubKey
 
-    override fun pubKey(): List<UByte> {
-        check(!consumed) { "key exchange already completed" }
-        return combinedPubKey
-    }
-    override fun ffdheGroup(): FfdheGroup? = null
-    override fun group(): NamedGroup = name
-    override fun close() {
-        consumed = true
-        val cl = classical
-        val pq = postQuantum
-        classical = null
-        postQuantum = null
-        try {
-            cl?.close()
-        } finally {
-            pq?.close()
-        }
-    }
+    public override fun ffdheGroup(): FfdheGroup? = null
+
+    public override fun group(): NamedGroup = this.name
+
+    public companion object
 }
 
-internal data class Layout(
-/**
+public open class Layout(
+    /**
      * Length of classical key share.
      */
-    internal val classicalShareLen: Int,
-/**
+    public var classicalShareLen: Int,
+    /**
      * Length of post-quantum key share sent by client
      */
-    internal val postQuantumClientShareLen: Int,
-/**
+    public var postQuantumClientShareLen: Int,
+    /**
      * Length of post-quantum key share sent by server
      */
-    internal val postQuantumServerShareLen: Int,
-/**
+    public var postQuantumServerShareLen: Int,
+    /**
      * Whether the post-quantum element comes first in shares and secrets.
      *
      * For dismal and unprincipled reasons, SECP256R1MLKEM768 has the
      * classical element first, while X25519MLKEM768 has it second.
      */
-    internal val postQuantumFirst: Boolean,
+    public var postQuantumFirst: Boolean,
 ) {
-    init {
-        require(classicalShareLen >= 0 && postQuantumClientShareLen >= 0 && postQuantumServerShareLen >= 0)
-    }
+    public open fun clone(): Layout = Layout(classicalShareLen, postQuantumClientShareLen, postQuantumServerShareLen, postQuantumFirst)
 
-    internal fun splitReceivedClientShare(share: List<UByte>): Pair<List<UByte>, List<UByte>>? = split(share, postQuantumClientShareLen)
-    internal fun splitReceivedServerShare(share: List<UByte>): Pair<List<UByte>, List<UByte>>? = split(share, postQuantumServerShareLen)
+    public open fun splitReceivedClientShare(share: List<UByte>): Pair<List<UByte>, List<UByte>>? = this.split(share, this.postQuantumClientShareLen)
 
-/**
+    public open fun splitReceivedServerShare(share: List<UByte>): Pair<List<UByte>, List<UByte>>? = this.split(share, this.postQuantumServerShareLen)
+
+    /**
      * Return the PQ and classical component of a key share.
      */
-    private fun split(share: List<UByte>, postQuantumShareLen: Int): Pair<List<UByte>, List<UByte>>? {
-        if (postQuantumShareLen > Int.MAX_VALUE - classicalShareLen || share.size != classicalShareLen + postQuantumShareLen) return null
-        return if (postQuantumFirst) {
-            share.subList(0, postQuantumShareLen) to share.subList(postQuantumShareLen, share.size)
-        } else {
-            share.subList(classicalShareLen, share.size) to share.subList(0, classicalShareLen)
+    public open fun split(share: List<UByte>, postQuantumShareLen: Int): Pair<List<UByte>, List<UByte>>? {
+        if (share.size != this.classicalShareLen + postQuantumShareLen) {
+            return null
+        }
+        return when (this.postQuantumFirst) {
+            true -> {
+                val (firstShare, secondShare) = share.splitAt(postQuantumShareLen)
+                Pair(firstShare, secondShare)
+            }
+            false -> {
+                val (firstShare1, secondShare1) = share.splitAt(this.classicalShareLen)
+                Pair(secondShare1, firstShare1)
+            }
         }
     }
 
-    internal fun concat(postQuantum: List<UByte>, classical: List<UByte>): ByteArray {
-        require(classical.size <= Int.MAX_VALUE - postQuantum.size)
-        val first = if (postQuantumFirst) postQuantum else classical
-        val second = if (postQuantumFirst) classical else postQuantum
-        val result = ByteArray(first.size + second.size)
-        for (i in first.indices) result[i] = first[i].toByte()
-        for (i in second.indices) result[first.size + i] = second[i].toByte()
-        return result
-    }
+    public open fun concat(postQuantum: List<UByte>, classical: List<UByte>): List<UByte> =
+        when (this.postQuantumFirst) {
+            true -> listOf(postQuantum, classical).concat()
+            false -> listOf(classical, postQuantum).concat()
+        }
+
+    public companion object
 }

@@ -1,10 +1,19 @@
 package io.github.kotlinmania.rustls.msgs.message
 
-/** Content type, version and size. */
-internal const val headerSize: Int = 1 + 2 + 2
+import io.github.kotlinmania.rustls.msgs.message.MessagePayload.*
 
-/** Maximum message payload size: 2^14 payload bytes and a 2KB allowance for ciphertext overheads. */
-internal const val maxPayload: Int = 16384 + 2048
+/**
+ * Content type, version and size.
+ */
+public val HEADER_SIZE: Int = 1 + 2 + 2
 
-/** Maximum on-the-wire message size. */
-internal const val maxWireSize: Int = maxPayload + headerSize
+/**
+ * Maximum message payload size.
+ * That's 2^14 payload bytes and a 2KB allowance for ciphertext overheads.
+ */
+public val MAX_PAYLOAD: UShort = 16384u.toUShort() + 2048u.toUShort()
+
+/**
+ * Maximum on-the-wire message size.
+ */
+public val MAX_WIRE_SIZE: Int = MAX_PAYLOAD.toInt() + HEADER_SIZE

@@ -1,155 +1,157 @@
 // port-lint: source conn/unbuffered.rs
 package io.github.kotlinmania.rustls.conn.unbuffered
 
+import io.github.kotlinmania.rustlang.core.clone.clone
+import io.github.kotlinmania.rustlang.core.fmt.DebugTuple
+import io.github.kotlinmania.rustlang.core.mem.replace
+import io.github.kotlinmania.rustlang.core.num.nonzero.NonZeroUsize
+import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.len
 import io.github.kotlinmania.rustls.client.clientconn.ClientConnectionData
-import io.github.kotlinmania.rustls.client.clientconn.MayEncryptEarlyData
 import io.github.kotlinmania.rustls.conn.UnbufferedConnectionCommon
-import io.github.kotlinmania.rustls.msgs.codec.ByteSlice
-import io.github.kotlinmania.rustls.msgs.codec.MutableByteSlice
+import io.github.kotlinmania.rustls.error.Error
 import io.github.kotlinmania.rustls.msgs.deframer.buffers.DeframerSliceBuffer
-import io.github.kotlinmania.rustls.msgs.message.outbound.OutboundChunks
 import io.github.kotlinmania.rustls.server.serverconn.ServerConnectionData
+import io.github.kotlinmania.rustlang.core.error.Error as StdError
+
+// Unbuffered connection API
 
 /**
- * Errors that may arise when encoding a handshake record
+ * Processes the TLS records in `incomingTls` buffer until a new [UnbufferedStatus] is
+ * reached.
  */
-public sealed class EncodeError(
-    message: String,
-) : Exception(message) {
-    /** Provided buffer was too small. */
-    public class InsufficientSize(
-        public val value: InsufficientSizeError,
-    ) : EncodeError("cannot encode due to insufficient size, ${value.requiredSize} bytes are required")
+public fun UnbufferedConnectionCommon<ClientConnectionData>.processTlsRecords(incomingTls: MutableList<UByte>): UnbufferedStatus<ClientConnectionData> = this.processTlsRecordsCommon(incomingTls, { false }, { error("unreachable") })
 
-    /** The handshake record has already been encoded; do not call encode again. */
-    public data object AlreadyEncoded : EncodeError("cannot encode, data has already been encoded")
-    public final override fun toString(): String = checkNotNull(message)
-    public companion object {
-        public fun from(value: InsufficientSizeError): EncodeError = InsufficientSize(value)
-    }
-}
-
-/**
- * Errors that may arise when encrypting application data
- */
-public sealed class EncryptError(
-    message: String,
-) : Exception(message) {
-    /** Provided buffer was too small. */
-    public class InsufficientSize(
-        public val value: InsufficientSizeError,
-    ) : EncryptError("cannot encrypt due to insufficient size, ${value.requiredSize} bytes are required")
-
-    /** Encrypter has been exhausted. */
-    public data object EncryptExhausted : EncryptError("encrypter has been exhausted")
-    public final override fun toString(): String = checkNotNull(message)
-    public companion object {
-        public fun from(value: InsufficientSizeError): EncryptError = InsufficientSize(value)
-    }
-}
-
-/**
- * Provided buffer was too small
- */
-public class InsufficientSizeError(
-    requiredSize: Int,
-) {
-    /** Buffer must be at least this size. */
-    public var requiredSize: Int = requiredSize
-        set(value) {
-            require(value >= 0)
-            field = value
-        }
-    init {
-        require(requiredSize >= 0)
-    }
-    public fun clone(): InsufficientSizeError = InsufficientSizeError(requiredSize)
-    public fun copy(requiredSize: Int = this.requiredSize): InsufficientSizeError = InsufficientSizeError(requiredSize)
-    public override fun toString(): String = "InsufficientSizeError { requiredSize: $requiredSize }"
-}
-
-// Kotlin runtime counterpart of the source's exclusive mutable connection borrow.
-internal class UnbufferedLease(
-    private val owner: UnbufferedConnectionCommon<*>,
-) : AutoCloseable {
-    private var released = false
-    internal fun ensureActive() {
-        check(!released && owner.ownsLease(this)) { "unbuffered status has expired" }
-    }
-    override fun close() {
-        if (!released) {
-            released = true
-            owner.releaseLease(this)
-        }
-    }
-}
-
-internal fun <Data> UnbufferedConnectionCommon<Data>.processTlsRecordsCommon(incomingTls: ByteArray): UnbufferedStatus<Data> {
-    val lease = beginRecordProcessing()
-    try {
-        val buffer = DeframerSliceBuffer.new(MutableByteSlice.from(incomingTls))
-        val progress = core.hsDeframer.progress()
+public fun <Data> UnbufferedConnectionCommon<Data>.processTlsRecordsCommon(incomingTls: MutableList<UByte>, earlyDataAvailable: (UnbufferedConnectionCommon<Data>) -> Boolean, earlyDataState: (UnbufferedConnectionCommon<Data>, MutableList<UByte>) -> ConnectionState<Data>): UnbufferedStatus<Data> {
+    val buffer = DeframerSliceBuffer.new(incomingTls)
+    val bufferProgress = this.core.hsDeframer.progress()
+    val (discard, state2) =
         while (true) {
-            val server = core.data as? ServerConnectionData
-            if (server?.earlyData?.peek() != null) {
-                return UnbufferedStatus(buffer.pendingDiscard(), Result.success(ConnectionState.ReadEarlyData(ReadEarlyData(this, lease, incomingTls))), lease)
+            if (earlyDataAvailable(this)) {
+                break
             }
-            if (!core.commonState.receivedPlaintext.isEmpty()) {
-                return UnbufferedStatus(buffer.pendingDiscard(), Result.success(ConnectionState.ReadTraffic(ReadTraffic(this, lease, incomingTls))), lease)
+            if (!this.core.commonState.receivedPlaintext.isEmpty()) {
+                break
             }
-            core.commonState.sendableTls.pop()?.let { chunk ->
-                return UnbufferedStatus(buffer.pendingDiscard(), Result.success(ConnectionState.EncodeTlsData(EncodeTlsData(this, lease, chunk))), lease)
+            when (val matchVal = this.core.commonState.sendableTls.pop()) {
+                null -> {}
+                else -> {
+                    break
+                }
             }
-            val message =
-                if (core.commonState.hasReceivedCloseNotify) {
+            val deframerOutput =
+                if (this.core.commonState.hasReceivedCloseNotify) {
                     null
                 } else {
-                    core.deframe(null, buffer.filledMut(), progress).getOrElse { failure ->
-                        buffer.queueDiscard(progress.takeDiscard())
-                        return UnbufferedStatus(buffer.pendingDiscard(), Result.failure(failure), lease)
+                    run {
+                        val matchVal1 = this.core.deframe(null, buffer.filledMut(), bufferProgress)
+                        when (matchVal1) { is Result.Ok<*, *> -> {
+                            val r = matchVal1.okValue()
+                            r
+                        }; is Result.Err<*, *> -> {
+                            val err = matchVal1.errValue()
+                            buffer.queueDiscard(bufferProgress.takeDiscard())
+                            return UnbufferedStatus(discard = buffer.pendingDiscard(), state = Result.Err<ConnectionState<Data>, Error>(err))
+                        } }
                     }
                 }
-            if (message != null) {
-                core.processUnbufferedMessage(message).getOrElse { failure ->
-                    buffer.queueDiscard(progress.takeDiscard())
-                    return UnbufferedStatus(buffer.pendingDiscard(), Result.failure(failure), lease)
+            if (deframerOutput != null) {
+                val msg = deframerOutput
+                var state1 =
+                    run {
+                        val matchVal2 = replace(this.core.state, Result.Err(Error.HandshakeNotComplete))
+                        when (matchVal2) { is Result.Ok<*, *> -> {
+                            val state = matchVal2.okValue()
+                            state
+                        }; is Result.Err<*, *> -> {
+                            val e = matchVal2.errValue()
+                            buffer.queueDiscard(bufferProgress.takeDiscard())
+                            this.core.state = Result.Err(e.clone())
+                            return UnbufferedStatus(discard = buffer.pendingDiscard(), state = Result.Err<ConnectionState<Data>, Error>(e))
+                        } }
+                    }
+                run {
+                    val matchVal3 = this.core.processMsg(msg, state1, null)
+                    when (matchVal3) { is Result.Ok<*, *> -> {
+                        val new = matchVal3.okValue()
+                        state1 = new
+                    }; is Result.Err<*, *> -> {
+                        val e1 = matchVal3.errValue()
+                        buffer.queueDiscard(bufferProgress.takeDiscard())
+                        this.core.state = Result.Err(e1.clone())
+                        return UnbufferedStatus(discard = buffer.pendingDiscard(), state = Result.Err<ConnectionState<Data>, Error>(e1))
+                    } }
                 }
-                buffer.queueDiscard(progress.takeDiscard())
-                continue
+                buffer.queueDiscard(bufferProgress.takeDiscard())
+                this.core.state = Result.Ok(state1)
+            } else if (this.wantsWrite) {
+                break
+            } else if (this.core.commonState.hasReceivedCloseNotify && !this.emittedPeerClosedState) {
+                this.emittedPeerClosedState = true
+                break
+            } else if (this.core.commonState.hasReceivedCloseNotify && this.core.commonState.hasSentCloseNotify) {
+                break
+            } else if (this.core.commonState.maySendApplicationData) {
+                break
+            } else {
+                break
             }
-            val state: ConnectionState<Data> =
-                when {
-                    wantsWrite -> ConnectionState.TransmitTlsData(TransmitTlsData(this, lease))
-                    core.commonState.hasReceivedCloseNotify && !emittedPeerClosedState -> {
-                        emittedPeerClosedState = true
-                        ConnectionState.PeerClosed
-                    }
-                    core.commonState.hasReceivedCloseNotify && core.commonState.hasSentCloseNotify -> ConnectionState.Closed
-                    core.commonState.maySendApplicationData -> ConnectionState.WriteTraffic(WriteTraffic(this, lease))
-                    else -> ConnectionState.BlockedHandshake
-                }
-            return UnbufferedStatus(buffer.pendingDiscard(), Result.success(state), lease)
         }
-    } catch (failure: Throwable) {
-        lease.close()
-        throw failure
+    return UnbufferedStatus(discard = discard, state = Result.Ok<ConnectionState<Data>, Error>(state2))
+}
+
+/**
+ * The current status of the `UnbufferedConnection *`
+ */
+public open class UnbufferedStatus<Data> internal constructor(
+    /**
+     * Number of bytes to discard
+     *
+     * After the `state` field of this object has been handled, `discard` bytes must be
+     * removed from the *front* of the `incomingTls` buffer that was passed to
+     * the [UnbufferedConnectionCommon.processTlsRecords] call that returned this object.
+     *
+     * This discard operation MUST happen *before*
+     * [UnbufferedConnectionCommon.processTlsRecords] is called again.
+     */
+    public var discard: Int,
+    stateCtorArg: Result<ConnectionState<Data>, Error>,
+) {
+    /**
+     * The current state of the handshake process
+     *
+     * This value MUST be handled prior to calling
+     * [UnbufferedConnectionCommon.processTlsRecords] again. See the documentation on the
+     * variants of [ConnectionState] for more details.
+     */
+    public var state: Result<ConnectionState<Data>, Error> = stateCtorArg
+        internal set
+
+    public companion object {
+        public operator fun <Data> invoke(
+            discard: Int,
+            state: Result<ConnectionState<Data>, Error>,
+        ): UnbufferedStatus<Data> = UnbufferedStatus<Data>(
+            discard = discard,
+            stateCtorArg = state,
+        )
     }
 }
+
+// for forwards compatibility; to support caller-side certificate verification
 
 /**
  * The state of the [UnbufferedConnectionCommon] object
  */
-public sealed class ConnectionState<out Data> {
+public sealed class ConnectionState<Data> {
     /**
      * One, or more, application data records are available
      *
      * See [ReadTraffic] for more details on how to use the enclosed object to access
      * the received data.
      */
-    public class ReadTraffic<Data>(
-        public val value: io.github.kotlinmania.rustls.conn.unbuffered.ReadTraffic<Data>,
-    ) : ConnectionState<Data>()
-
+    public data class ReadTraffic<Data>(public var value: io.github.kotlinmania.rustls.conn.unbuffered.ReadTraffic<Data>) : ConnectionState<Data>()
     /**
      * Connection has been cleanly closed by the peer.
      *
@@ -166,33 +168,25 @@ public sealed class ConnectionState<out Data> {
      * states, or close the connection cleanly by calling
      * [WriteTraffic.queueCloseNotify].
      */
-    public data object PeerClosed : ConnectionState<Nothing>()
-
+    public class PeerClosed<Data>() : ConnectionState<Data>()
     /**
      * Connection has been cleanly closed by both us and the peer.
      *
      * This is a terminal state.  No other states will be produced for this
      * connection.
      */
-    public data object Closed : ConnectionState<Nothing>()
-
+    public class Closed<Data>() : ConnectionState<Data>()
     /**
      * One, or more, early (RTT-0) data records are available
      */
-    public class ReadEarlyData<Data>(
-        public val value: io.github.kotlinmania.rustls.conn.unbuffered.ReadEarlyData<Data>,
-    ) : ConnectionState<Data>()
-
+    public data class ReadEarlyData<Data>(public var value: io.github.kotlinmania.rustls.conn.unbuffered.ReadEarlyData<Data>) : ConnectionState<Data>()
     /**
      * A Handshake record is ready for encoding
      *
      * Call [EncodeTlsData.encode] on the enclosed object, providing an `outgoingTls`
      * buffer to store the encoding
      */
-    public class EncodeTlsData<Data>(
-        public val value: io.github.kotlinmania.rustls.conn.unbuffered.EncodeTlsData<Data>,
-    ) : ConnectionState<Data>()
-
+    public data class EncodeTlsData<Data>(public var value: io.github.kotlinmania.rustls.conn.unbuffered.EncodeTlsData<Data>) : ConnectionState<Data>()
     /**
      * Previously encoded handshake records need to be transmitted
      *
@@ -207,18 +201,14 @@ public sealed class ConnectionState<out Data> {
      * handshake records. Call [TransmitTlsData.mayEncryptAppData] on the enclosed
      * object to probe if that's allowed.
      */
-    public class TransmitTlsData<Data>(
-        public val value: io.github.kotlinmania.rustls.conn.unbuffered.TransmitTlsData<Data>,
-    ) : ConnectionState<Data>()
-
+    public data class TransmitTlsData<Data>(public var value: io.github.kotlinmania.rustls.conn.unbuffered.TransmitTlsData<Data>) : ConnectionState<Data>()
     /**
      * More TLS data is needed to continue with the handshake
      *
      * Request more data from the peer and append the contents to the `incomingTls` buffer that
      * was passed to [UnbufferedConnectionCommon.processTlsRecords].
      */
-    public data object BlockedHandshake : ConnectionState<Nothing>()
-
+    public class BlockedHandshake<Data>() : ConnectionState<Data>()
     /**
      * The handshake process has been completed.
      *
@@ -234,104 +224,53 @@ public sealed class ConnectionState<out Data> {
      * appended to `incomingTls`, [UnbufferedConnectionCommon.processTlsRecords] will yield
      * the [ConnectionState.ReadTraffic] state.
      */
-    public class WriteTraffic<Data>(
-        public val value: io.github.kotlinmania.rustls.conn.unbuffered.WriteTraffic<Data>,
-    ) : ConnectionState<Data>()
+    public data class WriteTraffic<Data>(public var value: io.github.kotlinmania.rustls.conn.unbuffered.WriteTraffic<Data>) : ConnectionState<Data>()
 
-    public fun fmt(f: StringBuilder) {
-        f.append(
-            when (this) {
-                is ReadTraffic -> "ReadTraffic"
-                PeerClosed -> "PeerClosed"
-                Closed -> "Closed"
-                is ReadEarlyData -> "ReadEarlyData"
-                is EncodeTlsData -> "EncodeTlsData"
-                is TransmitTlsData -> "TransmitTlsData"
-                BlockedHandshake -> "BlockedHandshake"
-                is WriteTraffic -> "WriteTraffic"
-            },
-        )
+    public open fun fmt(f: StringBuilder) {
+        when (this) {
+            is ReadTraffic<*> -> DebugTuple(f, "ReadTraffic").finish()
+            is PeerClosed<*> -> f.append("PeerClosed")
+            is Closed<*> -> f.append("Closed")
+            is ReadEarlyData<*> -> DebugTuple(f, "ReadEarlyData").finish()
+            is EncodeTlsData<*> -> DebugTuple(f, "EncodeTlsData").finish()
+            is TransmitTlsData<*> -> DebugTuple(f, "TransmitTlsData").finish()
+            is BlockedHandshake<*> -> DebugTuple(f, "BlockedHandshake").finish()
+            is WriteTraffic<*> -> DebugTuple(f, "WriteTraffic").finish()
+        }
     }
-    public final override fun toString(): String = StringBuilder().also { fmt(it) }.toString()
-}
 
-/**
- * The current status of the [UnbufferedConnectionCommon].
- */
-public class UnbufferedStatus<Data> internal constructor(
-    /**
-     * Number of bytes to discard
-     *
-     * After the `state` field of this object has been handled, `discard` bytes must be
-     * removed from the *front* of the `incomingTls` buffer that was passed to
-     * the [UnbufferedConnectionCommon.processTlsRecords] call that returned this object.
-     *
-     * This discard operation MUST happen *before*
-     * [UnbufferedConnectionCommon.processTlsRecords] is called again.
-     */
-    public val discard: Int,
-    /**
-     * The current state of the handshake process
-     *
-     * This value MUST be handled prior to calling
-     * [UnbufferedConnectionCommon.processTlsRecords] again. See the documentation on the
-     * variants of [ConnectionState] for more details.
-     */
-    public val state: Result<ConnectionState<Data>>,
-    private val lease: UnbufferedLease,
-) : AutoCloseable {
-    /** Releases the source's mutable connection borrow. Adapter handles expire with this status. */
-    public override fun close() {
-        lease.close()
-    }
-    public override fun toString(): String = "UnbufferedStatus { discard: $discard, state: $state }"
-}
+    public companion object {
+        public fun <Data> from(v: io.github.kotlinmania.rustls.conn.unbuffered.ReadTraffic<Data>): ConnectionState<Data> = ConnectionState.ReadTraffic(v)
 
-/**
- * A decrypted application-data record
- */
-public class AppDataRecord(
-    /**
-     * Number of additional bytes to discard
-     *
-     * This number MUST be added to the value of [UnbufferedStatus.discard] *prior* to the
-     * discard operation. See [UnbufferedStatus.discard] for more details
-     */
-    public val discard: Int,
-    /**
-     * The payload of the app-data record
-     */
-    public val payload: ByteSlice,
-) {
-    init {
-        require(discard >= 0)
+        public fun <Data> from(v: io.github.kotlinmania.rustls.conn.unbuffered.ReadEarlyData<Data>): ConnectionState<Data> = ConnectionState.ReadEarlyData(v)
+
+        public fun <Data> from(v: io.github.kotlinmania.rustls.conn.unbuffered.EncodeTlsData<Data>): ConnectionState<Data> = ConnectionState.EncodeTlsData(v)
+
+        public fun <Data> from(v: io.github.kotlinmania.rustls.conn.unbuffered.TransmitTlsData<Data>): ConnectionState<Data> = ConnectionState.TransmitTlsData(v)
     }
 }
 
 /**
  * Application data is available
  */
-public class ReadTraffic<Data> internal constructor(
-    private val conn: UnbufferedConnectionCommon<Data>,
-    private val lease: UnbufferedLease,
-    // Retains the caller buffer for the source's forward-compatible in-place-decryption lifetime.
-    private val incomingTls: ByteArray,
+public open class ReadTraffic<Data>(
+    public var conn: UnbufferedConnectionCommon<Data>,
+    // for forwards compatibility; to support in-place decryption in the future
+    public var incomingTls: MutableList<UByte>,
+    // owner of the latest chunk obtained in `nextRecord`, as borrowed by
+    // `AppDataRecord`
+    public var chunk: List<UByte>?,
 ) {
-    // Owner of the latest chunk obtained in nextRecord, as borrowed by AppDataRecord.
-    private var chunk: ByteArray? = null
-
     // Note deprecate in favor of `Iterator` implementation, which requires in-place decryption
 
     /**
      * Decrypts and returns the next available app-data record
      */
-
-    public fun nextRecord(): Result<AppDataRecord>? {
-        lease.ensureActive()
-        chunk =
-            conn.core.commonState.receivedPlaintext
-                .pop()
-        return chunk?.let { Result.success(AppDataRecord(0, ByteSlice.from(it))) }
+    public open fun nextRecord(): Result<AppDataRecord, Error>? {
+        this.chunk = this.conn.core.commonState.receivedPlaintext.pop()
+        return this.chunk?.let({ chunk ->
+            Result.Ok(AppDataRecord(discard = 0, payload = chunk))
+        })
     }
 
     /**
@@ -339,81 +278,82 @@ public class ReadTraffic<Data> internal constructor(
      *
      * Returns `None` if there are no more app-data records
      */
+    public open fun peekLen(): NonZeroUsize? = this.conn.core.commonState.receivedPlaintext.peek().andThen({ ch -> NonZeroUsize.new(ch.len()) })
 
-    public fun peekLen(): Int? {
-        lease.ensureActive()
-        return conn.core.commonState.receivedPlaintext
-            .peek()
-            ?.size
-            ?.takeIf { it != 0 }
+    public companion object {
+        public fun <Data> new(conn: UnbufferedConnectionCommon<Data>, incomingTls: MutableList<UByte>): ReadTraffic<Data> = ReadTraffic(conn = conn, incomingTls = incomingTls, chunk = null)
     }
 }
 
 /**
  * Early application-data is available.
  */
-public class ReadEarlyData<Data> internal constructor(
-    private val conn: UnbufferedConnectionCommon<Data>,
-    private val lease: UnbufferedLease,
-    // Retains the caller buffer for the source's forward-compatible in-place-decryption lifetime.
-    private val incomingTls: ByteArray,
+public open class ReadEarlyData<Data>(
+    public var conn: UnbufferedConnectionCommon<Data>,
+    // for forwards compatibility; to support in-place decryption in the future
+    public var incomingTls: MutableList<UByte>,
+    // owner of the latest chunk obtained in `nextRecord`, as borrowed by
+    // `AppDataRecord`
+    public var chunk: List<UByte>?,
 ) {
-    // Owner of the latest chunk obtained in nextRecord, as borrowed by AppDataRecord.
-    private var chunk: ByteArray? = null
+    public companion object
+}
 
-    // Note deprecate in favor of `Iterator` implementation, which requires in-place decryption
+public fun ReadEarlyData.Companion.new(conn: UnbufferedConnectionCommon<ServerConnectionData>, incomingTls: MutableList<UByte>): ReadEarlyData<ServerConnectionData> = ReadEarlyData(conn = conn, incomingTls = incomingTls, chunk = null)
 
+// Note deprecate in favor of `Iterator` implementation, which requires in-place decryption
+
+/**
+ * decrypts and returns the next available app-data record
+ */
+public fun ReadEarlyData<ServerConnectionData>.nextRecord(): Result<AppDataRecord, Error>? {
+    this.chunk = this.conn.popEarlyData()
+    return this.chunk?.let({ chunk ->
+        Result.Ok(AppDataRecord(discard = 0, payload = chunk))
+    })
+}
+
+/**
+ * returns the payload size of the next app-data record *without* decrypting it
+ *
+ * returns `None` if there are no more app-data records
+ */
+public fun ReadEarlyData<ServerConnectionData>.peekLen(): NonZeroUsize? = this.conn.peekEarlyData().andThen({ ch -> NonZeroUsize.new(ch.len()) })
+
+/**
+ * A decrypted application-data record
+ */
+public open class AppDataRecord(
     /**
-     * decrypts and returns the next available app-data record
-     */
-
-    public fun nextRecord(): Result<AppDataRecord>? {
-        lease.ensureActive()
-        chunk = (conn.core.data as ServerConnectionData).earlyData.pop()
-        return chunk?.let { Result.success(AppDataRecord(0, ByteSlice.from(it))) }
-    }
-
-    /**
-     * returns the payload size of the next app-data record *without* decrypting it
+     * Number of additional bytes to discard
      *
-     * returns `None` if there are no more app-data records
+     * This number MUST be added to the value of [UnbufferedStatus.discard] *prior* to the
+     * discard operation. See [UnbufferedStatus.discard] for more details
      */
-
-    public fun peekLen(): Int? {
-        lease.ensureActive()
-        return (conn.core.data as ServerConnectionData)
-            .earlyData
-            .peek()
-            ?.size
-            ?.takeIf { it != 0 }
-    }
+    public var discard: Int,
+    /**
+     * The payload of the app-data record
+     */
+    public var payload: List<UByte>,
+) {
+    public companion object
 }
 
 /**
  * Allows encrypting app-data
  */
-public class WriteTraffic<Data> internal constructor(
-    private val conn: UnbufferedConnectionCommon<Data>,
-    private val lease: UnbufferedLease,
-    private val parentAlive: () -> Boolean = { true },
+public open class WriteTraffic<Data>(
+    public var conn: UnbufferedConnectionCommon<Data>,
 ) {
-    private var consumed = false
-    private fun ensureActive() {
-        lease.ensureActive()
-        check(!consumed && parentAlive()) { "write-traffic adapter has been consumed" }
-    }
-
     /**
      * Encrypts `applicationData` into the `outgoingTls` buffer
      *
      * Returns the number of bytes that were written into `outgoingTls`, or an error if
      * the provided buffer is too small. In the error case, `outgoingTls` is not modified
      */
-
-    public fun encrypt(applicationData: ByteArray, outgoingTls: ByteArray): Result<Int> {
-        ensureActive()
-        conn.core.maybeRefreshTrafficKeys()
-        return conn.core.commonState.writePlaintext(OutboundChunks.Single(ByteSlice.from(applicationData)), MutableByteSlice.from(outgoingTls))
+    public open fun encrypt(applicationData: List<UByte>, outgoingTls: MutableList<UByte>): Result<Int, EncryptError> {
+        this.conn.core.maybeRefreshTrafficKeys()
+        return this.conn.core.commonState.writePlaintext(applicationData.into(), outgoingTls)
     }
 
     /**
@@ -422,11 +362,7 @@ public class WriteTraffic<Data> internal constructor(
      * Returns the number of bytes that were written into `outgoingTls`, or an error if
      * the provided buffer is too small. In the error case, `outgoingTls` is not modified
      */
-
-    public fun queueCloseNotify(outgoingTls: ByteArray): Result<Int> {
-        ensureActive()
-        return conn.core.commonState.eagerSendCloseNotify(MutableByteSlice.from(outgoingTls))
-    }
+    public open fun queueCloseNotify(outgoingTls: MutableList<UByte>): Result<Int, EncryptError> = this.conn.core.commonState.eagerSendCloseNotify(outgoingTls)
 
     /**
      * Arranges for a TLS1.3 `keyUpdate` to be sent.
@@ -439,21 +375,17 @@ public class WriteTraffic<Data> internal constructor(
      * See [ConnectionCommon.refreshTrafficKeys] for full documentation,
      * including why you might call this and in what circumstances it will fail.
      */
+    public open fun refreshTrafficKeys(): Result<Unit, Error> = this.conn.core.refreshTrafficKeys()
 
-    public fun refreshTrafficKeys(): Result<Unit> {
-        ensureActive()
-        consumed = true
-        return conn.core.refreshTrafficKeys()
-    }
+    public companion object
 }
 
 /**
  * A handshake record must be encoded
  */
-public class EncodeTlsData<Data> internal constructor(
-    private val conn: UnbufferedConnectionCommon<Data>,
-    private val lease: UnbufferedLease,
-    private var chunk: ByteArray?,
+public open class EncodeTlsData<Data>(
+    public var conn: UnbufferedConnectionCommon<Data>,
+    public var chunk: List<UByte>?,
 ) {
     /**
      * Encodes a handshake record into the `outgoingTls` buffer
@@ -461,44 +393,36 @@ public class EncodeTlsData<Data> internal constructor(
      * Returns the number of bytes that were written into `outgoingTls`, or an error if
      * the provided buffer is too small. In the error case, `outgoingTls` is not modified
      */
-
-    public fun encode(outgoingTls: ByteArray): Result<Int> {
-        lease.ensureActive()
-        val pending = chunk ?: return Result.failure(EncodeError.AlreadyEncoded)
-        chunk = null
-        val requiredSize = pending.size
+    public open fun encode(outgoingTls: MutableList<UByte>): Result<Int, EncodeError> {
+        val chunk = this.chunk.also { this.chunk = null } ?: return Result.Err<Int, EncodeError>(EncodeError.AlreadyEncoded)
+        val requiredSize = chunk.len()
         return if (requiredSize > outgoingTls.size) {
-            chunk = pending
-            Result.failure(EncodeError.InsufficientSize(InsufficientSizeError(requiredSize)))
+            this.chunk = chunk
+            Result.Err<Int, EncodeError>(InsufficientSizeError(requiredSize = requiredSize).into())
         } else {
-            pending.copyInto(outgoingTls)
-            conn.wantsWrite = true
-            Result.success(requiredSize)
+            val written = chunk.len()
+            run { val dstTmp0 = outgoingTls; val srcTmp0 = chunk; for (idxTmp0 in srcTmp0.indices) dstTmp0[idxTmp0] = srcTmp0[idxTmp0] }
+            this.conn.wantsWrite = true
+            Result.Ok<Int, EncodeError>(written)
         }
+    }
+
+    public companion object {
+        public fun <Data> new(conn: UnbufferedConnectionCommon<Data>, chunk: List<UByte>): EncodeTlsData<Data> = EncodeTlsData(conn = conn, chunk = chunk)
     }
 }
 
 /**
  * Previously encoded TLS data must be transmitted
  */
-public class TransmitTlsData<Data> internal constructor(
-    private val conn: UnbufferedConnectionCommon<Data>,
-    private val lease: UnbufferedLease,
+public open class TransmitTlsData<Data>(
+    public var conn: UnbufferedConnectionCommon<Data>,
 ) {
-    private var consumed = false
-    private fun ensureActive() {
-        lease.ensureActive()
-        check(!consumed) { "transmit adapter has been consumed" }
-    }
-
     /**
      * Signals that the previously encoded TLS data has been transmitted
      */
-
-    public fun done() {
-        ensureActive()
-        consumed = true
-        conn.wantsWrite = false
+    public open fun done() {
+        this.conn.wantsWrite = false
     }
 
     /**
@@ -506,21 +430,82 @@ public class TransmitTlsData<Data> internal constructor(
      *
      * If allowed at this stage of the handshake process
      */
+    public open fun mayEncryptAppData(): WriteTraffic<Data>? =
+        if (this.conn.core.commonState.maySendApplicationData) {
+            WriteTraffic(conn = this.conn)
+        } else {
+            null
+        }
 
-    public fun mayEncryptAppData(): WriteTraffic<Data>? {
-        ensureActive()
-        return if (conn.core.commonState.maySendApplicationData) WriteTraffic(conn, lease) { !consumed } else null
-    }
+    public companion object
+}
 
+/**
+ * Errors that may arise when encoding a handshake record
+ */
+public sealed class EncodeError : StdError {
     /**
-     * returns an adapter that allows encrypting early (RTT-0) data before transmitting the
-     * already encoded TLS data
-     *
-     * IF allowed by the protocol
+     * Provided buffer was too small
      */
-    public fun mayEncryptEarlyData(): MayEncryptEarlyData? {
-        ensureActive()
-        val client = conn.core.data as? ClientConnectionData ?: return null
-        return if (client.earlyData.isEnabled()) MayEncryptEarlyData(conn, client, lease) { !consumed } else null
+    public data class InsufficientSize(public var value: InsufficientSizeError) : EncodeError()
+    /**
+     * The handshake record has already been encoded; do not call `encode` again
+     */
+    public data object AlreadyEncoded : EncodeError()
+
+    public open fun fmt(f: StringBuilder) {
+        when {
+            this is InsufficientSize -> {
+                val requiredSize = this.value.requiredSize
+                f.append("cannot encode due to insufficient size, $requiredSize bytes are required")
+            }
+            else -> f.append("cannot encode, data has already been encoded")
+        }
     }
+
+    public companion object {
+        public fun from(v: InsufficientSizeError): EncodeError = EncodeError.InsufficientSize(v)
+    }
+}
+
+/**
+ * Errors that may arise when encrypting application data
+ */
+public sealed class EncryptError : StdError {
+    /**
+     * Provided buffer was too small
+     */
+    public data class InsufficientSize(public var value: InsufficientSizeError) : EncryptError()
+    /**
+     * Encrypter has been exhausted
+     */
+    public data object EncryptExhausted : EncryptError()
+
+    public open fun fmt(f: StringBuilder) {
+        when {
+            this is InsufficientSize -> {
+                val requiredSize = this.value.requiredSize
+                f.append("cannot encrypt due to insufficient size, $requiredSize bytes are required")
+            }
+            else -> f.append("encrypter has been exhausted")
+        }
+    }
+
+    public companion object {
+        public fun from(v: InsufficientSizeError): EncryptError = EncryptError.InsufficientSize(v)
+    }
+}
+
+/**
+ * Provided buffer was too small
+ */
+public open class InsufficientSizeError(
+    /**
+     * buffer must be at least this size
+     */
+    public var requiredSize: Int,
+) {
+    public open fun clone(): InsufficientSizeError = InsufficientSizeError(requiredSize)
+
+    public companion object
 }

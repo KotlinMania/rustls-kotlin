@@ -1,13 +1,12 @@
 // port-lint: source common_state.rs
 package io.github.kotlinmania.rustls.commonstate
 
-import io.github.kotlinmania.log.Arguments
-import io.github.kotlinmania.log.debug
-import io.github.kotlinmania.log.error
-import io.github.kotlinmania.log.warn
-import io.github.kotlinmania.rustls.Error
-import io.github.kotlinmania.rustls.InvalidMessage
-import io.github.kotlinmania.rustls.PeerMisbehaved
+import io.github.kotlinmania.rustlang.core.clone.clone
+import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.slice.splitAt
+import io.github.kotlinmania.rustlang.core.str.len
+import io.github.kotlinmania.rustlang.core.str.splitAt
 import io.github.kotlinmania.rustls.conn.kernel.KernelState
 import io.github.kotlinmania.rustls.conn.unbuffered.EncryptError
 import io.github.kotlinmania.rustls.conn.unbuffered.InsufficientSizeError
@@ -16,10 +15,12 @@ import io.github.kotlinmania.rustls.enums.AlertDescription
 import io.github.kotlinmania.rustls.enums.ContentType
 import io.github.kotlinmania.rustls.enums.HandshakeType
 import io.github.kotlinmania.rustls.enums.ProtocolVersion
+import io.github.kotlinmania.rustls.error.Error
+import io.github.kotlinmania.rustls.error.InvalidMessage
+import io.github.kotlinmania.rustls.error.PeerMisbehaved
 import io.github.kotlinmania.rustls.hashhs.HandshakeHash
 import io.github.kotlinmania.rustls.msgs.alert.AlertMessagePayload
 import io.github.kotlinmania.rustls.msgs.base.Payload
-import io.github.kotlinmania.rustls.msgs.codec.MutableByteSlice
 import io.github.kotlinmania.rustls.msgs.enums.AlertLevel
 import io.github.kotlinmania.rustls.msgs.enums.KeyUpdateRequest
 import io.github.kotlinmania.rustls.msgs.fragmenter.MessageFragmenter
@@ -32,88 +33,60 @@ import io.github.kotlinmania.rustls.msgs.message.PlainMessage
 import io.github.kotlinmania.rustls.msgs.message.outbound.OutboundChunks
 import io.github.kotlinmania.rustls.msgs.message.outbound.OutboundOpaqueMessage
 import io.github.kotlinmania.rustls.msgs.message.outbound.OutboundPlainMessage
-import io.github.kotlinmania.rustls.quic.QueuedHandshake
-import io.github.kotlinmania.rustls.quic.Quic
 import io.github.kotlinmania.rustls.recordlayer.PreEncryptAction
 import io.github.kotlinmania.rustls.recordlayer.RecordLayer
 import io.github.kotlinmania.rustls.suites.PartiallyExtractedSecrets
 import io.github.kotlinmania.rustls.suites.SupportedCipherSuite
 import io.github.kotlinmania.rustls.tls12.ConnectionSecrets
 import io.github.kotlinmania.rustls.vecbuf.ChunkVecBuffer
-import io.github.kotlinmania.rustlspkitypes.CertificateDer
+import io.github.kotlinmania.rustls.versions.TLS13
+import io.github.kotlinmania.rustls.warn
 
 /**
  * Connection state common to both client and server connections.
  */
-public class CommonState private constructor(
-    internal val side: Side,
-) : AutoCloseable {
-    internal var negotiatedVersion: ProtocolVersion? = null
-    internal var handshakeKind: HandshakeKind? = null
-    internal val recordLayer: RecordLayer = RecordLayer.new()
-    internal var suite: SupportedCipherSuite? = null
-    internal var kxState: KxState = KxState.none()
-    internal var alpnProtocol: ProtocolName? = null
-    internal var alignedHandshake: Boolean = true
-    internal var maySendApplicationData: Boolean = false
-    internal var mayReceiveApplicationData: Boolean = false
-    internal var earlyTraffic: Boolean = false
-    private var sentFatalAlert = false
-
-    /** If we signaled end of stream. */
-    internal var hasSentCloseNotify = false
-
-    /** If the peer has signaled end of stream. */
-    internal var hasReceivedCloseNotify = false
-    internal var hasSeenEof = false
-    internal var peerCertificates: CertificateChain? = null
-    private val messageFragmenter = MessageFragmenter.default()
-    internal val receivedPlaintext = ChunkVecBuffer.new(defaultReceivedPlaintextLimit)
-    internal val sendableTls = ChunkVecBuffer.new(DEFAULT_BUFFER_LIMIT)
-    private var queuedKeyUpdateMessage: List<UByte>? = null
-
-    /** Protocol whose key schedule should be used; unused for TLS below1.3. */
-    internal var protocol = Protocol.Tcp
-    private var ownedQuic: Quic? = Quic.default()
-    internal val quic: Quic get() {
-        ensureOpen()
-        return checkNotNull(ownedQuic) { "QUIC state has been transferred" }
-    }
-    internal fun takeQuic(): Quic {
-        ensureOpen()
-        val result = quic
-        ownedQuic = null
-        return result
-    }
-    internal var enableSecretExtraction = false
-    private val temperCounters = TemperCounters.default()
-    internal var refreshTrafficKeysPending = false
-    internal var fips = false
-    internal var tls13TicketsReceived = 0u
-    private var disposed = false
-    private fun ensureOpen() {
-        check(!disposed) { "common connection state has been closed" }
-    }
-    public override fun close() {
-        if (!disposed) {
-            disposed = true
-            try {
-                recordLayer.close()
-            } finally {
-                val remainingQuic = ownedQuic
-                ownedQuic = null
-                remainingQuic?.close()
-            }
-        }
-    }
-
+public open class CommonState(
+    public var negotiatedVersion: ProtocolVersion?,
+    public var handshakeKind: HandshakeKind?,
+    public var side: Side,
+    public var recordLayer: RecordLayer,
+    public var suite: SupportedCipherSuite?,
+    public var kxState: KxState,
+    public var alpnProtocol: ProtocolName?,
+    public var alignedHandshake: Boolean,
+    public var maySendApplicationData: Boolean,
+    public var mayReceiveApplicationData: Boolean,
+    public var earlyTraffic: Boolean,
+    public var sentFatalAlert: Boolean,
+    /**
+     * If we signaled end of stream.
+     */
+    public var hasSentCloseNotify: Boolean,
+    /**
+     * If the peer has signaled end of stream.
+     */
+    public var hasReceivedCloseNotify: Boolean,
+    public var hasSeenEof: Boolean,
+    public var peerCertificates: CertificateChain?,
+    public var messageFragmenter: MessageFragmenter,
+    public var receivedPlaintext: ChunkVecBuffer,
+    public var sendableTls: ChunkVecBuffer,
+    public var queuedKeyUpdateMessage: List<UByte>?,
+    /**
+     * Protocol whose key schedule should be used. Unused for TLS < 1.3.
+     */
+    public var protocol: Protocol,
+    public var quic: io.github.kotlinmania.rustls.quic.Quic,
+    public var enableSecretExtraction: Boolean,
+    public var temperCounters: TemperCounters,
+    public var refreshTrafficKeysPending: Boolean,
+    public var fips: Boolean,
+    public var tls13TicketsReceived: UInt,
+) {
     /**
      * Returns true if the caller should call [Connection.writeTls] as soon as possible.
      */
-    public fun wantsWrite(): Boolean {
-        ensureOpen()
-        return !sendableTls.isEmpty()
-    }
+    public open fun wantsWrite(): Boolean = !this.sendableTls.isEmpty()
 
     /**
      * Returns true if the connection is currently performing the TLS handshake.
@@ -122,10 +95,7 @@ public class CommonState private constructor(
      * [Connection.processNewPackets] has been called, this might start to return `false`
      * while the final handshake packets still need to be extracted from the connection's buffers.
      */
-    public fun isHandshaking(): Boolean {
-        ensureOpen()
-        return !(maySendApplicationData && mayReceiveApplicationData)
-    }
+    public open fun isHandshaking(): Boolean = !(this.maySendApplicationData && this.mayReceiveApplicationData)
 
     /**
      * Retrieves the certificate chain or the raw public key used by the peer to authenticate.
@@ -144,185 +114,226 @@ public class CommonState private constructor(
      * For servers, this is the certificate chain or the raw public key of the client,
      * if client authentication was completed.
      *
-     * The return value is null until this value is available.
+     * The return value is None until this value is available.
      *
-     * Note: the return type of the 'certificate', when using raw public keys is `CertificateDer`
-     * even though this should technically be a `SubjectPublicKeyInfoDer`.
+     * Note: the return type of the `certificate`, when using raw public keys is `CertificateDer<>`
+     * even though this should technically be a `SubjectPublicKeyInfoDer<>`.
      * This choice simplifies the API and ensures backwards compatibility.
      */
-    public fun peerCertificates(): List<CertificateDer>? {
-        ensureOpen()
-        return peerCertificates?.deref()
-    }
+    public open fun peerCertificates(): List<CertificateDer>? = this.peerCertificates
 
     /**
      * Retrieves the protocol agreed with the peer via ALPN.
      *
-     * A return value of null after handshake completion
+     * A return value of `None` after handshake completion
      * means no protocol was agreed (because no protocols
      * were offered or accepted by the peer).
      */
-    public fun alpnProtocol(): List<UByte>? {
-        ensureOpen()
-        return getAlpnProtocol()
-    }
+    public open fun alpnProtocol(): List<UByte>? = this.getAlpnProtocol()
 
     /**
      * Retrieves the ciphersuite agreed with the peer.
      *
      * This returns None until the ciphersuite is agreed.
      */
-    public fun negotiatedCipherSuite(): SupportedCipherSuite? {
-        ensureOpen()
-        return suite?.clone()
-    }
+    public open fun negotiatedCipherSuite(): SupportedCipherSuite? = this.suite
 
     /**
      * Retrieves the key exchange group agreed with the peer.
      *
-     * This function may return null depending on the state of the connection,
+     * This function may return `None` depending on the state of the connection,
      * the type of handshake, and the protocol version.
      *
-     * If [CommonState.isHandshaking] is true this function will return null.
+     * If [CommonState.isHandshaking] is true this function will return `None`.
      * Similarly, if the [CommonState.handshakeKind] is [HandshakeKind.Resumed]
      * and the [CommonState.protocolVersion] is TLS 1.2, then no key exchange will have
-     * occurred and this function will return null.
+     * occurred and this function will return `None`.
      */
-    public fun negotiatedKeyExchangeGroup(): SupportedKxGroup? {
-        ensureOpen()
-        return kxState.completedGroup()
-    }
+    public open fun negotiatedKeyExchangeGroup(): SupportedKxGroup? =
+        when (val matchVal = this.kxState) {
+            is KxState.Complete -> {
+                val (group) = matchVal
+                group
+            }
+            else -> null
+        }
 
     /**
      * Retrieves the protocol version agreed with the peer.
      *
-     * This returns null until the version is agreed.
+     * This returns `None` until the version is agreed.
      */
-    public fun protocolVersion(): ProtocolVersion? {
-        ensureOpen()
-        return negotiatedVersion
-    }
+    public open fun protocolVersion(): ProtocolVersion? = this.negotiatedVersion
 
     /**
      * Which kind of handshake was performed.
      *
      * This tells you whether the handshake was a resumption or not.
      *
-     * This will return null before it is known which sort of
+     * This will return `None` before it is known which sort of
      * handshake occurred.
      */
-    public fun handshakeKind(): HandshakeKind? {
-        ensureOpen()
-        return handshakeKind
-    }
+    public open fun handshakeKind(): HandshakeKind? = this.handshakeKind
 
-    internal fun isTls13(): Boolean {
-        ensureOpen()
-        return negotiatedVersion == ProtocolVersion.Tlsv13
-    }
+    public open fun isTls13(): Boolean =
+        when (val matchVal = this.negotiatedVersion) {
+            ProtocolVersion.Tlsv13 -> true
+            else -> false
+        }
 
-    internal fun <Data> processMainProtocol(msg: Message, state: State<Data>, data: Data, sendablePlaintext: ChunkVecBuffer?): Result<State<Data>> {
-        ensureOpen()
-        if (mayReceiveApplicationData && !isTls13()) {
-            val reject = if (side == Side.Client) HandshakeType.HelloRequest else HandshakeType.ClientHello
-            if (msg.isHandshakeType(reject)) {
-                temperCounters.receivedRenegotiationRequest().getOrElse {
-                    state.close()
-                    return Result.failure(it)
+    public open fun <Data> processMainProtocol(msg: Message, state: State<Data>, data: Data, sendablePlaintext: ChunkVecBuffer?): Result<State<Data>, Error> {
+        var state1 = state
+        // For TLS1.2, outside of the handshake, send rejection alerts for
+        // renegotiation requests.  These can occur any time.
+        if (this.mayReceiveApplicationData && !this.isTls13()) {
+            val rejectTy =
+                when (this.side) {
+                    Side.Client -> HandshakeType.HelloRequest
+                    Side.Server -> HandshakeType.ClientHello
                 }
-                sendWarningAlert(AlertDescription.NoRenegotiation)
-                return Result.success(state)
+            if (msg.isHandshakeType(rejectTy)) {
+                when (val tryResult = this.temperCounters.receivedRenegotiationRequest()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<State<Data>, Error>(tryResult.errValue()) }
+                this.sendWarningAlert(AlertDescription.NoRenegotiation)
+                return Result.Ok<State<Data>, Error>(state1)
             }
         }
-        val result = state.handle(Context(this, data, sendablePlaintext), msg)
-        return result.fold({ Result.success(it.intoOwned()) }, { error ->
-            if (error is Error.InappropriateMessage || error is Error.InappropriateHandshakeMessage) {
-                Result.failure(sendFatalAlert(AlertDescription.UnexpectedMessage, error))
-            } else {
-                Result.failure(error)
+        val cx = Context(common = this, data = data, sendablePlaintext = sendablePlaintext)
+        return run {
+            val matchVal = state1.handle(cx, msg)
+            when {
+                matchVal is Result.Ok<*, *> -> {
+                    val next = matchVal.okValue()
+                    state1 = next.intoOwned()
+                    Result.Ok<State<Data>, Error>(state1)
+                }
+                matchVal is Result.Err<*, *> && matchVal.errValue() is Error.InappropriateMessage -> {
+                    val e = matchVal.errValue()
+                    Result.Err<State<Data>, Error>(this.sendFatalAlert(AlertDescription.UnexpectedMessage, e))
+                }
+                matchVal is Result.Err<*, *> && matchVal.errValue() is Error.InappropriateHandshakeMessage -> {
+                    val e1 = matchVal.errValue()
+                    Result.Err<State<Data>, Error>(this.sendFatalAlert(AlertDescription.UnexpectedMessage, e1))
+                }
+                else -> {
+                    val e2 = matchVal.errValue()
+                    Result.Err<State<Data>, Error>(e2)
+                }
             }
-        })
+        }
     }
 
-    internal fun writePlaintext(payload: OutboundChunks, outgoingTls: MutableByteSlice): Result<Int> {
-        ensureOpen()
-        if (payload.isEmpty()) return Result.success(0)
-        val fragments = messageFragmenter.fragmentPayload(ContentType.ApplicationData, ProtocolVersion.Tlsv12, payload.clone())
-        for (index in 0 until fragments.len()) {
-            when (recordLayer.preEncryptAction(index.toULong())) {
-                PreEncryptAction.Nothing -> Unit
-                PreEncryptAction.RefreshOrClose ->
-                    if (negotiatedVersion == ProtocolVersion.Tlsv13) {
-                        refreshTrafficKeysPending = true
-                    } else {
-                        error(Arguments("traffic keys exhausted, closing connection to prevent security failure", emptyList()))
-                        sendCloseNotify()
-                        return Result.failure(EncryptError.EncryptExhausted)
+    public open fun writePlaintext(payload: OutboundChunks, outgoingTls: MutableList<UByte>): Result<Int, EncryptError> {
+        if (payload.isEmpty()) {
+            return Result.Ok<Int, EncryptError>(0)
+        }
+        val fragments = this.messageFragmenter.fragmentPayload(ContentType.ApplicationData, ProtocolVersion.Tlsv12, payload.clone())
+        for (f in 0 until fragments.len()) {
+            when (this.recordLayer.preEncryptAction(f.toULong())) {
+                PreEncryptAction.Nothing -> {}
+                PreEncryptAction.RefreshOrClose -> when (val matchVal = this.negotiatedVersion) {
+                    ProtocolVersion.Tlsv13 -> {
+                        // driven by caller, as we don't have the `State` here
+                        this.refreshTrafficKeysPending = true
                     }
-                PreEncryptAction.Refuse -> return Result.failure(EncryptError.EncryptExhausted)
+                    else -> {
+                        this.sendCloseNotify()
+                        return Result.Err<Int, EncryptError>(EncryptError.EncryptExhausted)
+                    }
+                }
+                PreEncryptAction.Refuse -> {
+                    return Result.Err<Int, EncryptError>(EncryptError.EncryptExhausted)
+                }
             }
         }
-        perhapsWriteKeyUpdate()
-        checkRequiredSize(outgoingTls, fragments).getOrElse { return Result.failure(it) }
-        return Result.success(writeFragments(outgoingTls, messageFragmenter.fragmentPayload(ContentType.ApplicationData, ProtocolVersion.Tlsv12, payload)))
+        this.perhapsWriteKeyUpdate()
+        when (val tryResult = this.checkRequiredSize(outgoingTls, fragments)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Int, EncryptError>(tryResult.errValue()) }
+        val fragments1 = this.messageFragmenter.fragmentPayload(ContentType.ApplicationData, ProtocolVersion.Tlsv12, payload)
+        return Result.Ok<Int, EncryptError>(this.writeFragments(outgoingTls, fragments1))
     }
 
     // Changing the keys must not span any fragmented handshake
     // messages.  Otherwise the defragmented messages will have
     // been protected with two different record layer protections,
     // which is illegal.  Not mentioned in RFC.
-    internal fun checkAlignedHandshake(): Result<Unit> {
-        ensureOpen()
-        return if (!alignedHandshake) Result.failure(sendFatalAlert(AlertDescription.UnexpectedMessage, Error.PeerMisbehaved(PeerMisbehaved.KeyEpochWithPendingFragment))) else Result.success(Unit)
-    }
+    public open fun checkAlignedHandshake(): Result<Unit, Error> =
+        if (!this.alignedHandshake) {
+            Result.Err<Unit, Error>(this.sendFatalAlert(AlertDescription.UnexpectedMessage, PeerMisbehaved.KeyEpochWithPendingFragment))
+        } else {
+            Result.Ok<Unit, Error>(Unit)
+        }
 
     /**
      * Fragment `m`, encrypt the fragments, and then queue
      * the encrypted fragments for sending.
      */
-    internal fun sendMsgEncrypt(m: PlainMessage) {
-        ensureOpen()
-        val fragments = messageFragmenter.fragmentMessage(m)
-        for (fragment in fragments) sendSingleFragment(fragment)
+    public open fun sendMsgEncrypt(m: PlainMessage) {
+        val iter = this.messageFragmenter.fragmentMessage(m)
+        for (m1 in iter) {
+            this.sendSingleFragment(m1)
+        }
     }
 
     /**
      * Like sendMsgEncrypt, but operate on an appdata directly.
      */
-    private fun sendAppdataEncrypt(payload: OutboundChunks, limit: Limit): Int {
-        ensureOpen()
-        // The encrypted-data buffer limit is applied to plaintext here, differing by predictable cipher/record overhead.
-        val len = if (limit == Limit.Yes) sendableTls.applyLimit(payload.len()) else payload.len()
-        val fragments = messageFragmenter.fragmentPayload(ContentType.ApplicationData, ProtocolVersion.Tlsv12, payload.splitAt(len).before)
-        for (fragment in fragments) sendSingleFragment(fragment)
+    public open fun sendAppdataEncrypt(payload: OutboundChunks, limit: Limit): Int {
+        // Here, the limit on sendableTls applies to encrypted data,
+        // but we're respecting it for plaintext data -- so we'll
+        // be out by whatever the cipher+record overhead is.  That's a
+        // constant and predictable amount, so it's not a terrible issue.
+        val len =
+            when (limit) {
+                Limit.Yes -> this.sendableTls.applyLimit(payload.len())
+                Limit.No -> payload.len()
+            }
+        val iter = this.messageFragmenter.fragmentPayload(ContentType.ApplicationData, ProtocolVersion.Tlsv12, payload.splitAt(len).first)
+        for (m in iter) {
+            this.sendSingleFragment(m)
+        }
         return len
     }
 
-    private fun sendSingleFragment(m: OutboundPlainMessage) {
+    public open fun sendSingleFragment(m: OutboundPlainMessage) {
         if (m.typ == ContentType.Alert) {
-            queueTlsMessage(recordLayer.encryptOutgoing(m))
+            // Alerts are always sendable -- never quashed by a PreEncryptAction.
+            val em = this.recordLayer.encryptOutgoing(m)
+            this.queueTlsMessage(em)
             return
         }
-        when (recordLayer.nextPreEncryptAction()) {
-            PreEncryptAction.Nothing -> Unit
+        when (this.recordLayer.nextPreEncryptAction()) {
+            PreEncryptAction.Nothing -> {}
+            // Close connection once we start to run out of
+            // sequence space.
             PreEncryptAction.RefreshOrClose -> {
-                if (negotiatedVersion == ProtocolVersion.Tlsv13) {
-                    refreshTrafficKeysPending = true
-                } else {
-                    error(Arguments("traffic keys exhausted, closing connection to prevent security failure", emptyList()))
-                    sendCloseNotify()
-                    return
+                when (val matchVal = this.negotiatedVersion) {
+                    ProtocolVersion.Tlsv13 -> {
+                        // driven by caller, as we don't have the `State` here
+                        this.refreshTrafficKeysPending = true
+                    }
+                    else -> {
+                        this.sendCloseNotify()
+                        return
+                    }
                 }
             }
-            PreEncryptAction.Refuse -> return
+            // Refuse to wrap counter at all costs.  This
+            // is basically untestable unfortunately.
+            PreEncryptAction.Refuse -> {
+                return
+            }
         }
-        queueTlsMessage(recordLayer.encryptOutgoing(m))
+        val em1 = this.recordLayer.encryptOutgoing(m)
+        this.queueTlsMessage(em1)
     }
 
-    private fun sendPlainNonBuffering(payload: OutboundChunks, limit: Limit): Int {
-        check(maySendApplicationData && recordLayer.isEncrypting())
-        if (payload.isEmpty()) return 0
-        return sendAppdataEncrypt(payload, limit)
+    public open fun sendPlainNonBuffering(payload: OutboundChunks, limit: Limit): Int {
+        check(this.maySendApplicationData)
+        check(this.recordLayer.isEncrypting())
+        if (payload.isEmpty()) {
+            // Don't send empty fragments.
+            return 0
+        }
+        return this.sendAppdataEncrypt(payload, limit)
     }
 
     /**
@@ -330,10 +341,12 @@ public class CommonState private constructor(
      *
      * Also flush `sendablePlaintext` if it is `Some`.
      */
-    internal fun startOutgoingTraffic(sendablePlaintext: ChunkVecBuffer?) {
-        ensureOpen()
-        maySendApplicationData = true
-        if (sendablePlaintext != null) flushPlaintext(sendablePlaintext)
+    public open fun startOutgoingTraffic(sendablePlaintext: ChunkVecBuffer?) {
+        this.maySendApplicationData = true
+        if (sendablePlaintext != null) {
+            val sendablePlaintext1 = sendablePlaintext
+            this.flushPlaintext(sendablePlaintext1)
+        }
     }
 
     /**
@@ -341,116 +354,143 @@ public class CommonState private constructor(
      *
      * Also flush `sendablePlaintext` if it is `Some`.
      */
-    internal fun startTraffic(sendablePlaintext: ChunkVecBuffer?) {
-        ensureOpen()
-        mayReceiveApplicationData = true
-        startOutgoingTraffic(sendablePlaintext)
+    public open fun startTraffic(sendablePlaintext: ChunkVecBuffer?) {
+        this.mayReceiveApplicationData = true
+        this.startOutgoingTraffic(sendablePlaintext)
     }
 
     /**
      * Send any buffered plaintext.  Plaintext is buffered if
      * written during handshake.
      */
-    private fun flushPlaintext(sendablePlaintext: ChunkVecBuffer) {
-        if (!maySendApplicationData) return
+    public open fun flushPlaintext(sendablePlaintext: ChunkVecBuffer) {
+        if (!this.maySendApplicationData) {
+            return
+        }
         while (true) {
-            val bytes = sendablePlaintext.pop() ?: break
-            sendPlainNonBuffering(OutboundChunks.from(bytes.map { it.toUByte() }), Limit.No)
+            val matchVal = sendablePlaintext.pop()
+            if (matchVal == null) break
+            val buf = matchVal
+            this.sendPlainNonBuffering(buf.asSlice().into(), Limit.No)
         }
     }
 
     // Put m into sendableTls for writing.
-    private fun queueTlsMessage(m: OutboundOpaqueMessage) {
-        perhapsWriteKeyUpdate()
-        sendableTls.append(m.encode().map { it.toByte() }.toByteArray())
+    public open fun queueTlsMessage(m: OutboundOpaqueMessage) {
+        this.perhapsWriteKeyUpdate()
+        this.sendableTls.append(m.encode())
     }
 
-    internal fun perhapsWriteKeyUpdate() {
-        ensureOpen()
-        val message = queuedKeyUpdateMessage
-        queuedKeyUpdateMessage = null
-        if (message != null) sendableTls.append(message.map { it.toByte() }.toByteArray())
+    public open fun perhapsWriteKeyUpdate() {
+        when (val matchVal = this.queuedKeyUpdateMessage.also { this.queuedKeyUpdateMessage = null }) {
+            null -> {}
+            else -> {
+                val message = matchVal
+                this.sendableTls.append(message)
+            }
+        }
     }
 
     /**
      * Send a raw TLS message, fragmenting it if needed.
      */
-    internal fun sendMsg(m: Message, mustEncrypt: Boolean) {
-        ensureOpen()
-        if (protocol == Protocol.Quic) {
-            val payload = m.takePayload()
-            if (payload is MessagePayload.Alert) {
-                quic.alert = payload.value.description
-            } else {
-                check(payload is MessagePayload.Handshake || payload is MessagePayload.HandshakeFlight) { "QUIC uses TLS for the cryptographic handshake only" }
-                val bytes = mutableListOf<UByte>()
-                payload.encode(bytes)
-                quic.hsQueue.addLast(QueuedHandshake(mustEncrypt, bytes))
+    public open fun sendMsg(m: Message, mustEncrypt: Boolean) {
+        if (this.protocol == Protocol.Quic) {
+            when (val matchVal1 = m.payload) {
+                is MessagePayload.Alert -> {
+                    val (alert) = matchVal1
+                    this.quic.alert = alert.description
+                }
+                else -> {
+                    check(when (val matchVal = m.payload) {
+                        is MessagePayload.Handshake -> true
+                        is MessagePayload.HandshakeFlight -> true
+                        else -> false
+                    }) { "QUIC uses TLS for the cryptographic handshake only" }
+                    val bytes = mutableListOf()
+                    m.payload.encode(bytes)
+                    this.quic.hsQueue.addLast(Pair(mustEncrypt, bytes))
+                }
             }
             return
         }
-        val plain = PlainMessage.from(m)
         if (!mustEncrypt) {
-            for (fragment in messageFragmenter.fragmentMessage(plain)) queueTlsMessage(fragment.toUnencryptedOpaque())
+            val msg = m.into()
+            val iter = this.messageFragmenter.fragmentMessage(msg)
+            for (m1 in iter) {
+                this.queueTlsMessage(m1.toUnencryptedOpaque())
+            }
         } else {
-            sendMsgEncrypt(plain)
+            this.sendMsgEncrypt(m.into())
         }
     }
 
-    internal fun takeReceivedPlaintext(bytes: Payload) {
-        ensureOpen()
-        temperCounters.receivedAppData()
-        receivedPlaintext.append(bytes.bytes().map { it.toByte() }.toByteArray())
+    public open fun takeReceivedPlaintext(bytes: Payload) {
+        this.temperCounters.receivedAppData()
+        this.receivedPlaintext.append(bytes.intoVec())
     }
 
-    internal fun startEncryptionTls12(secrets: ConnectionSecrets, side: Side) {
-        ensureOpen()
-        secrets.makeCipherPair(side).use { pair ->
-            recordLayer.prepareMessageEncrypter(pair.takeEncrypter(), secrets.suite().common.confidentialityLimit)
-            recordLayer.prepareMessageDecrypter(pair.takeDecrypter())
+    public open fun startEncryptionTls12(secrets: ConnectionSecrets, side: Side) {
+        val (dec, enc) = secrets.makeCipherPair(side)
+        this.recordLayer.prepareMessageEncrypter(enc, secrets.suite().common.confidentialityLimit)
+        this.recordLayer.prepareMessageDecrypter(dec)
+    }
+
+    public open fun missingExtension(why: PeerMisbehaved): Error = this.sendFatalAlert(AlertDescription.MissingExtension, why)
+
+    public open fun sendWarningAlert(desc: AlertDescription) {
+        warn("Sending warning alert {desc:?}")
+        this.sendWarningAlertNoLog(desc)
+    }
+
+    public open fun processAlert(alert: AlertMessagePayload): Result<Unit, Error> {
+        // Reject unknown AlertLevels.
+        when (val matchVal = alert.level) {
+            is AlertLevel.Unknown -> {
+                return Result.Err<Unit, Error>(this.sendFatalAlert(AlertDescription.IllegalParameter, Error.AlertReceived(alert.description)))
+            }
+            else -> {}
         }
-    }
-
-    internal fun missingExtension(why: PeerMisbehaved): Error = sendFatalAlert(AlertDescription.MissingExtension, Error.PeerMisbehaved(why))
-
-    private fun sendWarningAlert(desc: AlertDescription) {
-        warn(Arguments("Sending warning alert $desc", emptyList()))
-        sendWarningAlertNoLog(desc)
-    }
-
-    internal fun processAlert(alert: AlertMessagePayload): Result<Unit> {
-        ensureOpen()
-        if (alert.level is AlertLevel.Unknown) return Result.failure(sendFatalAlert(AlertDescription.IllegalParameter, Error.AlertReceived(alert.description)))
-        if (mayReceiveApplicationData && alert.description == AlertDescription.CloseNotify) {
-            hasReceivedCloseNotify = true
-            return Result.success(Unit)
+        // If we get a CloseNotify, make a note to declare EOF to our
+        // caller.  But do not treat unauthenticated alerts like this.
+        if (this.mayReceiveApplicationData && alert.description == AlertDescription.CloseNotify) {
+            this.hasReceivedCloseNotify = true
+            return Result.Ok<Unit, Error>(Unit)
         }
+        // Warnings are nonfatal for TLS1.2, but outlawed in TLS1.3
+        // (except, for no good reason, userCancelled).
         val err = Error.AlertReceived(alert.description)
         if (alert.level == AlertLevel.Warning) {
-            temperCounters.receivedWarningAlert().getOrElse { return Result.failure(it) }
-            if (isTls13() && alert.description != AlertDescription.UserCanceled) return Result.failure(sendFatalAlert(AlertDescription.DecodeError, err))
-            if (alert.description != AlertDescription.UserCanceled) warn(Arguments("TLS alert warning received: $alert", emptyList()))
-            return Result.success(Unit)
+            when (val tryResult = this.temperCounters.receivedWarningAlert()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+            if (this.isTls13() && alert.description != AlertDescription.UserCanceled) {
+                return Result.Err<Unit, Error>(this.sendFatalAlert(AlertDescription.DecodeError, err))
+            }
+            // Some implementations send pointless `userCanceled` alerts, don't log them
+            // in release mode (https://bugs.openjdk.org/browse/JDK-8323517).
+            if (alert.description != AlertDescription.UserCanceled || false) {
+                warn("TLS alert warning received: {alert:?}")
+            }
+            return Result.Ok<Unit, Error>(Unit)
         }
-        return Result.failure(err)
+        return Result.Err<Unit, Error>(err)
     }
 
-    internal fun sendCertVerifyErrorAlert(err: Error): Error =
-        sendFatalAlert(
-            when (err) {
-                is Error.InvalidCertificate -> err.error.toAlertDescription()
-                is Error.PeerMisbehaved -> AlertDescription.IllegalParameter
-                else -> AlertDescription.HandshakeFailure
-            },
-            err,
-        )
+    public open fun sendCertVerifyErrorAlert(err: Error): Error =
+        this.sendFatalAlert(when (err) {
+            is Error.InvalidCertificate -> {
+                val (e) = err
+                e.clone().into()
+            }
+            is Error.PeerMisbehaved -> AlertDescription.IllegalParameter
+            else -> AlertDescription.HandshakeFailure
+        }, err)
 
-    internal fun sendFatalAlert(desc: AlertDescription, err: Throwable): Error {
-        ensureOpen()
-        check(!sentFatalAlert)
-        sendMsg(Message.buildAlert(AlertLevel.Fatal, desc), recordLayer.isEncrypting())
-        sentFatalAlert = true
-        return tlsError(err)
+    public open fun sendFatalAlert(desc: AlertDescription, err: Any): Error {
+        check(!this.sentFatalAlert)
+        val m = Message.buildAlert(AlertLevel.Fatal, desc)
+        this.sendMsg(m, this.recordLayer.isEncrypting())
+        this.sentFatalAlert = true
+        return err.into()
     }
 
     /**
@@ -460,57 +500,61 @@ public class CommonState private constructor(
      *
      * Does nothing if any `closeNotify` or fatal alert was already sent.
      */
-    public fun sendCloseNotify() {
-        ensureOpen()
-        if (sentFatalAlert) return
-        debug(Arguments("Sending warning alert ${AlertDescription.CloseNotify}", emptyList()))
-        sentFatalAlert = true
-        hasSentCloseNotify = true
-        sendWarningAlertNoLog(AlertDescription.CloseNotify)
-    }
-
-    internal fun eagerSendCloseNotify(outgoingTls: MutableByteSlice): Result<Int> {
-        sendCloseNotify()
-        checkRequiredSize(outgoingTls, emptyList<OutboundPlainMessage>().iterator()).getOrElse { return Result.failure(it) }
-        return Result.success(writeFragments(outgoingTls, emptyList<OutboundPlainMessage>().iterator()))
-    }
-
-    private fun sendWarningAlertNoLog(desc: AlertDescription) {
-        sendMsg(Message.buildAlert(AlertLevel.Warning, desc), recordLayer.isEncrypting())
-    }
-
-    private fun checkRequiredSize(outgoingTls: MutableByteSlice, fragments: Iterator<OutboundPlainMessage>): Result<Unit> {
-        var required = sendableTls.len().toLong()
-        for (message in fragments) required += message.encodedLen(recordLayer)
-        require(required <= Int.MAX_VALUE)
-        return if (required > outgoingTls.size) Result.failure(EncryptError.InsufficientSize(InsufficientSizeError(required.toInt()))) else Result.success(Unit)
-    }
-
-    private fun writeFragments(outgoingTls: MutableByteSlice, fragments: Iterator<OutboundPlainMessage>): Int {
-        var written = 0
-        // Pre-existing TLS messages must precede the newly encrypted fragments.
-        while (true) {
-            val message = sendableTls.pop() ?: break
-            for (index in message.indices) outgoingTls[written + index] = message[index].toUByte()
-            written += message.size
+    public open fun sendCloseNotify() {
+        if (this.sentFatalAlert) {
+            return
         }
-        for (message in fragments) {
-            val encoded = recordLayer.encryptOutgoing(message).encode()
-            for (index in encoded.indices) outgoingTls[written + index] = encoded[index]
-            written += encoded.size
+        this.sentFatalAlert = true
+        this.hasSentCloseNotify = true
+        this.sendWarningAlertNoLog(AlertDescription.CloseNotify)
+    }
+
+    public open fun eagerSendCloseNotify(outgoingTls: MutableList<UByte>): Result<Int, EncryptError> {
+        this.sendCloseNotify()
+        when (val tryResult = this.checkRequiredSize(outgoingTls, listOf().intoIter())) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Int, EncryptError>(tryResult.errValue()) }
+        return Result.Ok<Int, EncryptError>(this.writeFragments(outgoingTls, listOf().intoIter()))
+    }
+
+    public open fun sendWarningAlertNoLog(desc: AlertDescription) {
+        val m = Message.buildAlert(AlertLevel.Warning, desc)
+        this.sendMsg(m, this.recordLayer.isEncrypting())
+    }
+
+    public open fun checkRequiredSize(outgoingTls: MutableList<UByte>, fragments: Any): Result<Unit, EncryptError> {
+        var requiredSize = this.sendableTls.len()
+        for (m in fragments) {
+            requiredSize += m.encodedLen(this.recordLayer)
+        }
+        if (requiredSize > outgoingTls.size) {
+            return Result.Err<Unit, EncryptError>(EncryptError.InsufficientSize(InsufficientSizeError(requiredSize = requiredSize)))
+        }
+        return Result.Ok<Unit, EncryptError>(Unit)
+    }
+
+    public open fun writeFragments(outgoingTls: MutableList<UByte>, fragments: Any): Int {
+        var written = 0
+        // Any pre-existing encrypted messages in `sendableTls` must
+        // be output before encrypting any of the `fragments`.
+        while (true) {
+            val matchVal = this.sendableTls.pop()
+            if (matchVal == null) break
+            val message = matchVal
+            val len = message.len()
+            run { val dstTmp0 = outgoingTls; val srcTmp0 = message; for (idxTmp0 in srcTmp0.indices) dstTmp0[(written) + idxTmp0] = srcTmp0[idxTmp0] }
+            written += len
+        }
+        for (m in fragments) {
+            val em = this.recordLayer.encryptOutgoing(m).encode()
+            val len1 = em.len()
+            run { val dstTmp1 = outgoingTls; val srcTmp1 = em; for (idxTmp1 in srcTmp1.indices) dstTmp1[(written) + idxTmp1] = srcTmp1[idxTmp1] }
+            written += len1
         }
         return written
     }
 
-    internal fun setMaxFragmentSize(new: Int?): Result<Unit> {
-        ensureOpen()
-        return messageFragmenter.setMaxFragmentSize(new)
-    }
+    public open fun setMaxFragmentSize(new: Int?): Result<Unit, Error> = this.messageFragmenter.setMaxFragmentSize(new)
 
-    internal fun getAlpnProtocol(): List<UByte>? {
-        ensureOpen()
-        return alpnProtocol?.asRef()
-    }
+    public open fun getAlpnProtocol(): List<UByte>? = this.alpnProtocol?.let({ it.asRef() })
 
     /**
      * Returns true if the caller should call [Connection.readTls] as soon
@@ -520,41 +564,35 @@ public class CommonState private constructor(
      * this returns false.  If your application respects this mechanism,
      * only one full TLS message will be buffered by rustls.
      */
-    public fun wantsRead(): Boolean {
-        ensureOpen()
-        return receivedPlaintext.isEmpty() && !hasReceivedCloseNotify && (maySendApplicationData || sendableTls.isEmpty())
+    public open fun wantsRead(): Boolean {
+        // We want to read more data all the time, except when we have unprocessed plaintext.
+        // This provides back-pressure to the TCP buffers. We also don't want to read more after
+        // the peer has sent us a close notification.
+        //
+        // In the handshake case we don't have readable plaintext before the handshake has
+        // completed, but also don't want to read if we still have sendable tls.
+        return this.receivedPlaintext.isEmpty() && !this.hasReceivedCloseNotify && (this.maySendApplicationData || this.sendableTls.isEmpty())
     }
 
-    internal fun currentIoState(): IoState {
-        ensureOpen()
-        return IoState(sendableTls.len(), receivedPlaintext.len(), hasReceivedCloseNotify)
-    }
+    public open fun currentIoState(): IoState = IoState(tlsBytesToWrite = this.sendableTls.len(), plaintextBytesToRead = this.receivedPlaintext.len(), peerHasClosed = this.hasReceivedCloseNotify)
 
-    internal fun isQuic(): Boolean {
-        ensureOpen()
-        return protocol == Protocol.Quic
-    }
+    public open fun isQuic(): Boolean = this.protocol == Protocol.Quic
 
-    internal fun shouldUpdateKey(keyUpdateRequest: KeyUpdateRequest): Result<Boolean> {
-        ensureOpen()
-        temperCounters.receivedKeyUpdateRequest().getOrElse { return Result.failure(it) }
+    public open fun shouldUpdateKey(keyUpdateRequest: KeyUpdateRequest): Result<Boolean, Error> {
+        when (val tryResult = this.temperCounters.receivedKeyUpdateRequest()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Boolean, Error>(tryResult.errValue()) }
         return when (keyUpdateRequest) {
-            KeyUpdateRequest.UpdateNotRequested -> Result.success(false)
-            KeyUpdateRequest.UpdateRequested -> Result.success(queuedKeyUpdateMessage == null)
-            else -> Result.failure(sendFatalAlert(AlertDescription.IllegalParameter, InvalidMessage.InvalidKeyUpdate))
+            KeyUpdateRequest.UpdateNotRequested -> Result.Ok<Boolean, Error>(false)
+            KeyUpdateRequest.UpdateRequested -> Result.Ok<Boolean, Error>(this.queuedKeyUpdateMessage == null)
+            else -> Result.Err<Boolean, Error>(this.sendFatalAlert(AlertDescription.IllegalParameter, InvalidMessage.InvalidKeyUpdate))
         }
     }
 
-    internal fun enqueueKeyUpdateNotification() {
-        ensureOpen()
+    public open fun enqueueKeyUpdateNotification() {
         val message = PlainMessage.from(Message.buildKeyUpdateNotify())
-        queuedKeyUpdateMessage = recordLayer.encryptOutgoing(message.borrowOutbound()).encode()
+        this.queuedKeyUpdateMessage = this.recordLayer.encryptOutgoing(message.borrowOutbound()).encode()
     }
 
-    internal fun receivedTls13ChangeCipherSpec(): Result<Unit> {
-        ensureOpen()
-        return temperCounters.receivedTls13ChangeCipherSpec()
-    }
+    public open fun receivedTls13ChangeCipherSpec(): Result<Unit, Error> = this.temperCounters.receivedTls13ChangeCipherSpec()
 
     /**
      * Send plaintext application data, fragmenting and
@@ -563,17 +601,19 @@ public class CommonState private constructor(
      * If internal buffers are too small, this function will not accept
      * all the data.
      */
-    internal fun bufferPlaintext(payload: OutboundChunks, sendablePlaintext: ChunkVecBuffer): Int {
-        ensureOpen()
-        perhapsWriteKeyUpdate()
-        return sendPlain(payload, Limit.Yes, sendablePlaintext)
+    public open fun bufferPlaintext(payload: OutboundChunks, sendablePlaintext: ChunkVecBuffer): Int {
+        this.perhapsWriteKeyUpdate()
+        return this.sendPlain(payload, Limit.Yes, sendablePlaintext)
     }
 
-    internal fun sendEarlyPlaintext(data: List<UByte>): Int {
-        ensureOpen()
-        check(earlyTraffic && recordLayer.isEncrypting())
-        if (data.isEmpty()) return 0
-        return sendAppdataEncrypt(OutboundChunks.from(data), Limit.Yes)
+    public open fun sendEarlyPlaintext(data: List<UByte>): Int {
+        check(this.earlyTraffic)
+        check(this.recordLayer.isEncrypting())
+        if (data.isEmpty()) {
+            // Don't send empty fragments.
+            return 0
+        }
+        return this.sendAppdataEncrypt(data.into(), Limit.Yes)
     }
 
     /**
@@ -583,28 +623,36 @@ public class CommonState private constructor(
      * Returns the number of bytes written from `data`: this might
      * be less than `data.len()` if buffer limits were exceeded.
      */
-    private fun sendPlain(payload: OutboundChunks, limit: Limit, sendablePlaintext: ChunkVecBuffer): Int {
-        if (!maySendApplicationData) return if (limit == Limit.Yes) sendablePlaintext.appendLimitedCopy(payload) else sendablePlaintext.append(payload.toVec().map { it.toByte() }.toByteArray())
-        return sendPlainNonBuffering(payload, limit)
+    public open fun sendPlain(payload: OutboundChunks, limit: Limit, sendablePlaintext: ChunkVecBuffer): Int {
+        if (!this.maySendApplicationData) {
+            // If we haven't completed handshaking, buffer
+            // plaintext to send once we do.
+            val len =
+                when (limit) {
+                    Limit.Yes -> sendablePlaintext.appendLimitedCopy(payload)
+                    Limit.No -> sendablePlaintext.append(payload.toVec())
+                }
+            return len
+        }
+        return this.sendPlainNonBuffering(payload, limit)
     }
 
     public companion object {
-        internal fun new(side: Side): CommonState = CommonState(side)
+        public fun new(side: Side): CommonState = CommonState(negotiatedVersion = null, handshakeKind = null, side = side, recordLayer = RecordLayer.new(), suite = null, kxState = KxState.default(), alpnProtocol = null, alignedHandshake = true, maySendApplicationData = false, mayReceiveApplicationData = false, earlyTraffic = false, sentFatalAlert = false, hasSentCloseNotify = false, hasReceivedCloseNotify = false, hasSeenEof = false, peerCertificates = null, messageFragmenter = MessageFragmenter.default(), receivedPlaintext = ChunkVecBuffer.new(DEFAULT_RECEIVED_PLAINTEXT_LIMIT), sendableTls = ChunkVecBuffer.new(DEFAULT_BUFFER_LIMIT), queuedKeyUpdateMessage = null, protocol = Protocol.Tcp, quic = io.github.kotlinmania.rustls.quic.Quic.default(), enableSecretExtraction = false, temperCounters = TemperCounters.default(), refreshTrafficKeysPending = false, fips = false, tls13TicketsReceived = 0u)
     }
 }
 
 /**
  * Describes which sort of handshake happened.
  */
-public enum class HandshakeKind {
+public sealed class HandshakeKind {
     /**
      * A full handshake.
      *
      * This is the typical TLS connection initiation process when resumption is
      * not yet unavailable, and the initial `ClientHello` was accepted by the server.
      */
-    Full,
-
+    public data object Full : HandshakeKind()
     /**
      * A full TLS1.3 handshake, with an extra round-trip for a `HelloRetryRequest`.
      *
@@ -612,8 +660,7 @@ public enum class HandshakeKind {
      * is unacceptable for several reasons, the most likely if no supported key
      * shares were offered by the client.
      */
-    FullWithHelloRetryRequest,
-
+    public data object FullWithHelloRetryRequest : HandshakeKind()
     /**
      * A resumed handshake.
      *
@@ -621,175 +668,303 @@ public enum class HandshakeKind {
      * full ones, but can only happen when the peers have previously done a full
      * handshake together, and then remember data about it.
      */
-    Resumed,
+    public data object Resumed : HandshakeKind()
+
+    public fun rustEquals(other: HandshakeKind): Boolean = this == other
+
+    private fun kmDiscriminant(): Int =
+        when (this) {
+        Full -> 0
+        FullWithHelloRetryRequest -> 1
+        Resumed -> 2
+        }
+
+    public fun toByte(): Byte = kmDiscriminant().toByte()
+
+    public fun toUByte(): UByte = kmDiscriminant().toUByte()
+
+    public fun toShort(): Short = kmDiscriminant().toShort()
+
+    public fun toUShort(): UShort = kmDiscriminant().toUShort()
+
+    public fun toInt(): Int = kmDiscriminant()
+
+    public fun toUInt(): UInt = kmDiscriminant().toUInt()
+
+    public fun toLong(): Long = kmDiscriminant().toLong()
+
+    public fun toULong(): ULong = kmDiscriminant().toULong()
+}
+
+/**
+ * Values of this structure are returned from [Connection.processNewPackets]
+ * and tell the caller the current I/O state of the TLS connection.
+ */
+public open class IoState(
+    public var tlsBytesToWrite: Int,
+    public var plaintextBytesToRead: Int,
+    public var peerHasClosed: Boolean,
+) {
+    /**
+     * How many bytes could be written by [Connection.writeTls] if called
+     * right now.  A non-zero value implies [CommonState.wantsWrite].
+     */
+    public open fun tlsBytesToWrite(): Int = this.tlsBytesToWrite
+
+    /**
+     * How many plaintext bytes could be obtained via [std.io.Read]
+     * without further I/O.
+     */
+    public open fun plaintextBytesToRead(): Int = this.plaintextBytesToRead
+
+    /**
+     * True if the peer has sent us a closeNotify alert.  This is
+     * the TLS mechanism to securely half-close a TLS connection,
+     * and signifies that the peer will not send any further data
+     * on this connection.
+     *
+     * This is also signalled via returning `Ok(0)` from
+     * [std.io.Read], after all the received bytes have been
+     * retrieved.
+     */
+    public open fun peerHasClosed(): Boolean = this.peerHasClosed
+
+    public companion object
+}
+
+public interface State<Data> {
+    public fun handle(cx: Context<Data>, message: Message): Result<State<Data>, Error>
+
+    public fun exportKeyingMaterial(output: MutableList<UByte>, label: List<UByte>, context: List<UByte>?): Result<Unit, Error> = Result.Err<Unit, Error>(Error.HandshakeNotComplete)
+
+    public fun extractSecrets(): Result<PartiallyExtractedSecrets, Error> = Result.Err<PartiallyExtractedSecrets, Error>(Error.HandshakeNotComplete)
+
+    public fun sendKeyUpdateRequest(common: CommonState): Result<Unit, Error> = Result.Err<Unit, Error>(Error.HandshakeNotComplete)
+
+    public fun handleDecryptError() {}
+
+    public fun intoExternalState(): Result<KernelState, Error> = Result.Err<KernelState, Error>(Error.HandshakeNotComplete)
+
+    public fun intoOwned(): State<Data>
+}
+
+public open class Context<Data>(
+    public var common: CommonState,
+    public var data: Data,
+    /**
+     * Buffered plaintext. This is `Some` if any plaintext was written during handshake and `None`
+     * otherwise.
+     */
+    public var sendablePlaintext: ChunkVecBuffer?,
+) {
+    public companion object
 }
 
 /**
  * Side of the connection.
  */
-public enum class Side {
+public sealed class Side {
     /**
      * A client initiates the connection.
      */
-    Client,
-
+    public data object Client : Side()
     /**
      * A server waits for a client to connect.
      */
-    Server,
+    public data object Server : Side()
 
-    ;
+    public fun rustEquals(other: Side): Boolean = this == other
 
-    internal fun peer(): Side =
+    private fun kmDiscriminant(): Int =
+        when (this) {
+        Client -> 0
+        Server -> 1
+        }
+
+    public fun toByte(): Byte = kmDiscriminant().toByte()
+
+    public fun toUByte(): UByte = kmDiscriminant().toUByte()
+
+    public fun toShort(): Short = kmDiscriminant().toShort()
+
+    public fun toUShort(): UShort = kmDiscriminant().toUShort()
+
+    public fun toInt(): Int = kmDiscriminant()
+
+    public fun toUInt(): UInt = kmDiscriminant().toUInt()
+
+    public fun toLong(): Long = kmDiscriminant().toLong()
+
+    public fun toULong(): ULong = kmDiscriminant().toULong()
+
+    public open fun peer(): Side =
         when (this) {
             Side.Client -> Side.Server
             Side.Server -> Side.Client
         }
 }
 
-internal enum class Protocol {
-    Tcp,
-    Quic,
-}
+public sealed class Protocol {
+    public data object Tcp : Protocol()
+    public data object Quic : Protocol()
 
-public class IoState internal constructor(
-    private val tlsBytesToWrite: Int,
-    private val plaintextBytesToRead: Int,
-    private val peerHasClosed: Boolean,
-) {
-    init {
-        require(tlsBytesToWrite >= 0 && plaintextBytesToRead >= 0)
-    }
-    override fun equals(other: Any?): Boolean = other is IoState && tlsBytesToWrite == other.tlsBytesToWrite && plaintextBytesToRead == other.plaintextBytesToRead && peerHasClosed == other.peerHasClosed
-    override fun hashCode(): Int = 31 * (31 * tlsBytesToWrite + plaintextBytesToRead) + peerHasClosed.hashCode()
-    override fun toString(): String = "IoState { tls_bytes_to_write: $tlsBytesToWrite, plaintext_bytes_to_read: $plaintextBytesToRead, peer_has_closed: $peerHasClosed }"
+    public fun rustEquals(other: Protocol): Boolean = this == other
 
-    /** How many TLS bytes could be written without further protocol work. */
-    public fun tlsBytesToWrite(): Int = tlsBytesToWrite
-
-    /** How many plaintext bytes could be read without further IO. */
-    public fun plaintextBytesToRead(): Int = plaintextBytesToRead
-
-    /** Whether the peer has signaled a clean half-close. */
-    public fun peerHasClosed(): Boolean = peerHasClosed
-}
-
-internal interface State<Data> : AutoCloseable {
-    /** Handle a message, consuming this state and returning its successor. */
-    fun handle(cx: Context<Data>, message: Message): Result<State<Data>>
-    override fun close()
-    fun exportKeyingMaterial(output: ByteArray, label: List<UByte>, context: List<UByte>?): Result<Unit> = Result.failure(Error.HandshakeNotComplete)
-    fun extractSecrets(): Result<PartiallyExtractedSecrets> = Result.failure(Error.HandshakeNotComplete)
-    fun sendKeyUpdateRequest(common: CommonState): Result<Unit> = Result.failure(Error.HandshakeNotComplete)
-    fun handleDecryptError() {}
-    fun intoExternalState(): Result<KernelState> {
-        close()
-        return Result.failure(Error.HandshakeNotComplete)
-    }
-    fun intoOwned(): State<Data>
-}
-
-internal class Context<Data>(
-    internal val common: CommonState,
-    internal val data: Data,
-    internal var sendablePlaintext: ChunkVecBuffer?,
-)
-
-private enum class Limit { Yes, No }
-
-private class TemperCounters private constructor() {
-    private var allowedWarningAlerts = 4
-    private var allowedRenegotiationRequests = 1
-    private var allowedKeyUpdateRequests = initialKeyUpdateRequests
-    private var allowedMiddleboxCcs = 2
-    fun receivedWarningAlert(): Result<Unit> {
-        if (allowedWarningAlerts == 0) return Result.failure(Error.PeerMisbehaved(PeerMisbehaved.TooManyWarningAlertsReceived))
-        allowedWarningAlerts--
-        return Result.success(Unit)
-    }
-    fun receivedRenegotiationRequest(): Result<Unit> {
-        if (allowedRenegotiationRequests == 0) return Result.failure(Error.PeerMisbehaved(PeerMisbehaved.TooManyRenegotiationRequests))
-        allowedRenegotiationRequests--
-        return Result.success(Unit)
-    }
-    fun receivedKeyUpdateRequest(): Result<Unit> {
-        if (allowedKeyUpdateRequests == 0) return Result.failure(Error.PeerMisbehaved(PeerMisbehaved.TooManyKeyUpdateRequests))
-        allowedKeyUpdateRequests--
-        return Result.success(Unit)
-    }
-    fun receivedTls13ChangeCipherSpec(): Result<Unit> {
-        if (allowedMiddleboxCcs == 0) return Result.failure(Error.PeerMisbehaved(PeerMisbehaved.IllegalMiddleboxChangeCipherSpec))
-        allowedMiddleboxCcs--
-        return Result.success(Unit)
-    }
-    fun receivedAppData() {
-        allowedKeyUpdateRequests = initialKeyUpdateRequests
-    }
-    companion object {
-        private const val initialKeyUpdateRequests = 32
-        fun default(): TemperCounters = TemperCounters()
-    }
-}
-
-internal class KxState private constructor(
-    private var group: SupportedKxGroup?,
-    private var completed: Boolean,
-) {
-    internal fun complete() {
-        check(group != null && !completed)
-        completed = true
-    }
-    internal fun completedGroup(): SupportedKxGroup? = if (completed) group else null
-    internal companion object {
-        internal fun none(): KxState = KxState(null, false)
-        internal fun start(group: SupportedKxGroup): KxState = KxState(group, false)
-        internal fun completed(group: SupportedKxGroup): KxState = KxState(group, true)
-    }
-}
-
-internal abstract class HandshakeFlight protected constructor(
-    private val hash: HandshakeHash,
-    private val tls13: Boolean,
-) {
-    private val body = mutableListOf<UByte>()
-    private var finished = false
-    internal val transcript: HandshakeHash
-        get() {
-            check(!finished)
-            return hash
+    private fun kmDiscriminant(): Int =
+        when (this) {
+        Tcp -> 0
+        Quic -> 1
         }
-    internal fun add(hs: HandshakeMessagePayload) {
-        check(!finished)
-        val start = body.size
-        hs.encode(body)
-        transcript.add(body.subList(start, body.size))
-    }
-    internal fun finish(common: CommonState) {
-        check(!finished)
-        finished = true
-        common.sendMsg(Message(if (tls13) ProtocolVersion.Tlsv13 else ProtocolVersion.Tlsv12, MessagePayload.HandshakeFlight(Payload.new(body))), tls13)
-    }
+
+    public fun toByte(): Byte = kmDiscriminant().toByte()
+
+    public fun toUByte(): UByte = kmDiscriminant().toUByte()
+
+    public fun toShort(): Short = kmDiscriminant().toShort()
+
+    public fun toUShort(): UShort = kmDiscriminant().toUShort()
+
+    public fun toInt(): Int = kmDiscriminant()
+
+    public fun toUInt(): UInt = kmDiscriminant().toUInt()
+
+    public fun toLong(): Long = kmDiscriminant().toLong()
+
+    public fun toULong(): ULong = kmDiscriminant().toULong()
 }
-internal class HandshakeFlightTls12 private constructor(
-    transcript: HandshakeHash,
-) : HandshakeFlight(transcript, false) {
-    internal companion object {
-        internal fun new(transcript: HandshakeHash): HandshakeFlightTls12 = HandshakeFlightTls12(transcript)
-    }
+
+public sealed class Limit {
+    public data object Yes : Limit()
+    public data object No : Limit()
+
+    private fun kmDiscriminant(): Int =
+        when (this) {
+        Yes -> 0
+        No -> 1
+        }
+
+    public fun toByte(): Byte = kmDiscriminant().toByte()
+
+    public fun toUByte(): UByte = kmDiscriminant().toUByte()
+
+    public fun toShort(): Short = kmDiscriminant().toShort()
+
+    public fun toUShort(): UShort = kmDiscriminant().toUShort()
+
+    public fun toInt(): Int = kmDiscriminant()
+
+    public fun toUInt(): UInt = kmDiscriminant().toUInt()
+
+    public fun toLong(): Long = kmDiscriminant().toLong()
+
+    public fun toULong(): ULong = kmDiscriminant().toULong()
 }
-internal class HandshakeFlightTls13 private constructor(
-    transcript: HandshakeHash,
-) : HandshakeFlight(transcript, true) {
-    internal companion object {
-        internal fun new(transcript: HandshakeHash): HandshakeFlightTls13 = HandshakeFlightTls13(transcript)
+
+/**
+ * Tracking technically-allowed protocol actions
+ * that we limit to avoid denial-of-service vectors.
+ */
+public open class TemperCounters(
+    public var allowedWarningAlerts: UByte,
+    public var allowedRenegotiationRequests: UByte,
+    public var allowedKeyUpdateRequests: UByte,
+    public var allowedMiddleboxCcs: UByte,
+) {
+    public open fun receivedWarningAlert(): Result<Unit, Error> =
+        when (this.allowedWarningAlerts) {
+            0u.toUByte() -> Result.Err<Unit, Error>(PeerMisbehaved.TooManyWarningAlertsReceived.into())
+            else -> {
+                this.allowedWarningAlerts -= 1u.toUByte()
+                Result.Ok<Unit, Error>(Unit)
+            }
+        }
+
+    public open fun receivedRenegotiationRequest(): Result<Unit, Error> =
+        when (this.allowedRenegotiationRequests) {
+            0u.toUByte() -> Result.Err<Unit, Error>(PeerMisbehaved.TooManyRenegotiationRequests.into())
+            else -> {
+                this.allowedRenegotiationRequests -= 1u.toUByte()
+                Result.Ok<Unit, Error>(Unit)
+            }
+        }
+
+    public open fun receivedKeyUpdateRequest(): Result<Unit, Error> =
+        when (this.allowedKeyUpdateRequests) {
+            0u.toUByte() -> Result.Err<Unit, Error>(PeerMisbehaved.TooManyKeyUpdateRequests.into())
+            else -> {
+                this.allowedKeyUpdateRequests -= 1u.toUByte()
+                Result.Ok<Unit, Error>(Unit)
+            }
+        }
+
+    public open fun receivedTls13ChangeCipherSpec(): Result<Unit, Error> =
+        when (this.allowedMiddleboxCcs) {
+            0u.toUByte() -> Result.Err<Unit, Error>(PeerMisbehaved.IllegalMiddleboxChangeCipherSpec.into())
+            else -> {
+                this.allowedMiddleboxCcs -= 1u.toUByte()
+                Result.Ok<Unit, Error>(Unit)
+            }
+        }
+
+    public open fun receivedAppData() {
+        this.allowedKeyUpdateRequests = TemperCounters.INITIAL_KEY_UPDATE_REQUESTS
+    }
+
+    public companion object {
+        // cf. BoringSSL `kMaxKeyUpdates`
+        // <https://github.com/google/boringssl/blob/dec5989b793c56ad4dd32173bd2d8595ca78b398/ssl/tls13Both.cc#L35-L38>
+        public val INITIAL_KEY_UPDATE_REQUESTS: UByte = 32u.toUByte()
+
+        public fun default(): TemperCounters = TemperCounters(allowedWarningAlerts = 4u.toUByte(), allowedRenegotiationRequests = 1u.toUByte(), allowedKeyUpdateRequests = TemperCounters.INITIAL_KEY_UPDATE_REQUESTS, allowedMiddleboxCcs = 2u.toUByte())
     }
 }
 
-private fun tlsError(error: Throwable): Error =
-    when (error) {
-        is Error -> error
-        is InvalidMessage -> Error.InvalidMessage(error)
-        else -> throw IllegalArgumentException("unsupported TLS error conversion", error)
+public sealed class KxState {
+    public data object None : KxState()
+    public data class Start(public var value: SupportedKxGroup) : KxState()
+    public data class Complete(public var value: SupportedKxGroup) : KxState()
+
+    public open fun complete() {
+        var selfMut = this
+        check(when (selfMut) {
+            is Start -> true
+            else -> false
+        })
+        if (selfMut is Start) {
+            val (group) = selfMut
+            selfMut = KxState.Complete(group)
+        }
     }
-private const val defaultReceivedPlaintextLimit = 16 * 1024
-internal const val DEFAULT_BUFFER_LIMIT = 64 * 1024
+}
+
+public open class HandshakeFlight(
+    public var transcript: HandshakeHash,
+    public var body: List<UByte>,
+) {
+    public val tls13: Boolean = false
+
+    public open fun add(hs: HandshakeMessagePayload) {
+        val startLen = this.body.size
+        hs.encode(this.body)
+        this.transcript.add(((this.body).subList(startLen, (this.body).size)))
+    }
+
+    public open fun finish(common: CommonState) {
+        common.sendMsg(Message(version = when (TLS13) {
+            true -> ProtocolVersion.Tlsv13
+            false -> ProtocolVersion.Tlsv12
+        }, payload = MessagePayload.HandshakeFlight(Payload.new(this.body))), TLS13)
+    }
+
+    public companion object {
+        public fun new(transcript: HandshakeHash, tls13: Boolean): HandshakeFlight = HandshakeFlight(transcript = transcript, body = mutableListOf())
+    }
+}
+
+public typealias HandshakeFlightTls12 = HandshakeFlight
+
+public typealias HandshakeFlightTls13 = HandshakeFlight
+
+public val DEFAULT_RECEIVED_PLAINTEXT_LIMIT: Int = 16 * 1024
+
+public val DEFAULT_BUFFER_LIMIT: Int = 64 * 1024

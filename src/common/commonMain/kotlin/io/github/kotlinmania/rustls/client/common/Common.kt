@@ -1,57 +1,43 @@
 // port-lint: source client/common.rs
 package io.github.kotlinmania.rustls.client.common
 
-import io.github.kotlinmania.log.Arguments
-import io.github.kotlinmania.log.trace
+import io.github.kotlinmania.rustls.client.clientconn.ResolvesClientCert
+import io.github.kotlinmania.rustls.compress.CertCompressor
+import io.github.kotlinmania.rustls.crypto.hmac.CertifiedKey
+import io.github.kotlinmania.rustls.crypto.hmac.Signer
+import io.github.kotlinmania.rustls.enums.SignatureScheme
 import io.github.kotlinmania.rustls.msgs.enums.ExtensionType
 import io.github.kotlinmania.rustls.msgs.handshake.CertificateChain
+import io.github.kotlinmania.rustls.msgs.handshake.DistinguishedName
 import io.github.kotlinmania.rustls.msgs.handshake.ProtocolName
 import io.github.kotlinmania.rustls.msgs.handshake.ServerExtensions
 
-internal class ServerCertDetails private constructor(
-    certChain: CertificateChain,
-    ocspResponse: List<UByte>,
+public open class ServerCertDetails(
+    public var certChain: CertificateChain,
+    public var ocspResponse: List<UByte>,
 ) {
-    private class Details(
-        var certChain: CertificateChain,
-        var ocspResponse: List<UByte>,
-    )
-    private var state: Details? = Details(certChain, ocspResponse.toList())
-    private fun active(): Details = checkNotNull(state) { "server certificate details have been consumed" }
-    internal var certChain: CertificateChain
-        get() = active().certChain
-        set(value) {
-            active().certChain = value
-        }
-    internal var ocspResponse: List<UByte>
-        get() = active().ocspResponse
-        set(value) {
-            active().ocspResponse = value.toList()
-        }
-
-    internal fun intoOwned(): ServerCertDetails {
-        val current = active()
-        state = null
-        return ServerCertDetails(current.certChain.intoOwned(), current.ocspResponse)
+    public open fun intoOwned(): ServerCertDetails {
+        val certChain = this.certChain
+        val ocspResponse = this.ocspResponse
+        return ServerCertDetails(certChain = certChain.intoOwned(), ocspResponse = ocspResponse)
     }
 
     public companion object {
-        internal fun new(certChain: CertificateChain, ocspResponse: List<UByte>): ServerCertDetails = ServerCertDetails(certChain = certChain, ocspResponse = ocspResponse)
+        public fun new(certChain: CertificateChain, ocspResponse: List<UByte>): ServerCertDetails = ServerCertDetails(certChain = certChain, ocspResponse = ocspResponse)
     }
-    override fun toString(): String = "ServerCertDetails { cert_chain: $certChain, ocsp_response: $ocspResponse }"
 }
 
-internal class ClientHelloDetails private constructor(
-    internal var alpnProtocols: List<ProtocolName>,
-    internal var sentExtensions: List<ExtensionType>,
-    internal var extensionOrderSeed: UShort,
-    internal var offeredCertCompression: Boolean,
+public open class ClientHelloDetails(
+    public var alpnProtocols: List<ProtocolName>,
+    public var sentExtensions: List<ExtensionType>,
+    public var extensionOrderSeed: UShort,
+    public var offeredCertCompression: Boolean,
 ) {
-    internal fun serverSentUnsolicitedExtensions(receivedExts: ServerExtensions, allowedUnsolicited: List<ExtensionType>): Boolean {
-        val extensions = receivedExts.collectUsed() + receivedExts.unknownExtensions.map { ExtensionType.from(it) }
+    public open fun serverSentUnsolicitedExtensions(receivedExts: ServerExtensions, allowedUnsolicited: List<ExtensionType>): Boolean {
+        val extensions = receivedExts.collectUsed()
+        extensions.extend(receivedExts.unknownExtensions.iter().map({ ext -> ExtensionType.from(ext) }))
         for (extType in extensions) {
-            if (!sentExtensions.contains(extType) && !allowedUnsolicited.contains(extType)) {
-                trace("rustls::client::common", Arguments("Unsolicited extension $extType", emptyList()))
+            if (!this.sentExtensions.contains(extType) && !allowedUnsolicited.contains(extType)) {
                 return true
             }
         }
@@ -59,6 +45,37 @@ internal class ClientHelloDetails private constructor(
     }
 
     public companion object {
-        internal fun new(alpnProtocols: List<ProtocolName>, extensionOrderSeed: UShort): ClientHelloDetails = ClientHelloDetails(alpnProtocols.map { it.clone() }, emptyList(), extensionOrderSeed, false)
+        public fun new(alpnProtocols: List<ProtocolName>, extensionOrderSeed: UShort): ClientHelloDetails = ClientHelloDetails(alpnProtocols = alpnProtocols, sentExtensions = mutableListOf(), extensionOrderSeed = extensionOrderSeed, offeredCertCompression = false)
+    }
+}
+
+public sealed class ClientAuthDetails {
+    /**
+     * Send an empty `Certificate` and no `CertificateVerify`.
+     */
+    public data class Empty(public var authContextTls13: List<UByte>?) : ClientAuthDetails()
+    /**
+     * Send a non-empty `Certificate` and a `CertificateVerify`.
+     */
+    public data class Verify(public var certkey: CertifiedKey, public var signer: Signer, public var authContextTls13: List<UByte>?, public var compressor: CertCompressor?) : ClientAuthDetails()
+
+    public companion object {
+        public fun resolve(resolver: ResolvesClientCert, canames: List<DistinguishedName>?, sigschemes: List<SignatureScheme>, authContextTls13: List<UByte>?, compressor: CertCompressor?): ClientAuthDetails {
+            val acceptableIssuers = canames.unwrapOrDefault().iter().map({ p -> p.asRef() }).toMutableList()
+            when (val matchVal = resolver.resolve(acceptableIssuers, sigschemes)) {
+                null -> {}
+                else -> {
+                    val certkey = matchVal
+                    when (val matchVal1 = certkey.key.chooseScheme(sigschemes)) {
+                        null -> {}
+                        else -> {
+                            val signer = matchVal1
+                            return ClientAuthDetails.Verify(certkey = certkey, signer = signer, authContextTls13 = authContextTls13, compressor = compressor)
+                        }
+                    }
+                }
+            }
+            return ClientAuthDetails.Empty(authContextTls13 = authContextTls13)
+        }
     }
 }

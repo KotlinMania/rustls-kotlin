@@ -3,34 +3,40 @@
 
 package io.github.kotlinmania.rustls.tls13.keyschedule
 
-import io.github.kotlinmania.rustls.Error
+import io.github.kotlinmania.rustlang.core.clone.clone
+import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.len
 import io.github.kotlinmania.rustls.commonstate.CommonState
 import io.github.kotlinmania.rustls.commonstate.Side
 import io.github.kotlinmania.rustls.crypto.SharedSecret
 import io.github.kotlinmania.rustls.crypto.cipher.AeadKey
 import io.github.kotlinmania.rustls.crypto.cipher.Iv
 import io.github.kotlinmania.rustls.crypto.cipher.MessageDecrypter
-import io.github.kotlinmania.rustls.crypto.cipher.NONCE_LEN
 import io.github.kotlinmania.rustls.crypto.cipher.Tls13AeadAlgorithm
-import io.github.kotlinmania.rustls.crypto.cipher.UnsupportedOperationError
-import io.github.kotlinmania.rustls.crypto.cipher.fromError
 import io.github.kotlinmania.rustls.crypto.hash.Output
 import io.github.kotlinmania.rustls.crypto.hmac.Tag
 import io.github.kotlinmania.rustls.crypto.tls13.Hkdf
 import io.github.kotlinmania.rustls.crypto.tls13.HkdfExpander
 import io.github.kotlinmania.rustls.crypto.tls13.OkmBlock
+import io.github.kotlinmania.rustls.crypto.tls13.OutputLengthError
 import io.github.kotlinmania.rustls.crypto.tls13.expand
+import io.github.kotlinmania.rustls.error.Error
 import io.github.kotlinmania.rustls.keylog.KeyLog
 import io.github.kotlinmania.rustls.msgs.message.Message
-import io.github.kotlinmania.rustls.msgs.message.PlainMessage
 import io.github.kotlinmania.rustls.quic.Secrets
 import io.github.kotlinmania.rustls.suites.ConnectionTrafficSecrets
 import io.github.kotlinmania.rustls.suites.PartiallyExtractedSecrets
 import io.github.kotlinmania.rustls.tls13.Tls13CipherSuite
-import io.github.kotlinmania.zeroize.zeroize
+import io.github.kotlinmania.rustls.tls13.keyschedule.SecretKind.*
 
-// Key schedule maintenance for TLS1.3.
-// Typestates prevent deriving application keys from an early or trivial secret.
+// Key schedule maintenance for TLS1.3
+
+// We express the state of a contained KeySchedule using these
+// typestates.  This means we can write code that cannot accidentally
+// (e.g.) encrypt application data using a KeySchedule solely constructed
+// with an empty or trivial secret, or extract the wrong kind of secrets
+// at a given point.
 
 /**
  * The "early secret" stage of the key schedule WITH a PSK.
@@ -41,13 +47,9 @@ import io.github.kotlinmania.zeroize.zeroize
  *
  * See [KeySchedulePreHandshake] for more information.
  */
-internal class KeyScheduleEarly private constructor(
-    ks: KeySchedule,
-) : AutoCloseable {
-    private val ks = OwnedValue(ks)
-    internal fun takeSchedule(): KeySchedule = ks.take()
-    override fun close() = ks.close()
-
+public open class KeyScheduleEarly(
+    public var ks: KeySchedule,
+) {
     /**
      * Computes the `clientEarlyTrafficSecret` and writes it
      * to `common`.
@@ -59,22 +61,26 @@ internal class KeyScheduleEarly private constructor(
      *               = clientEarlyTrafficSecret
      * ```
      */
-
-    internal fun clientEarlyTrafficSecret(hsHash: Output, keyLog: KeyLog, clientRandom: UByteArray, common: CommonState) {
-        val secret = ks.get().deriveLoggedSecret(SecretKind.ClientEarlyTrafficSecret, hsHash, keyLog, clientRandom)
-        transfer(secret) {
-            when (common.side) {
-                Side.Client -> ks.get().inner.setEncrypter(secret, common)
-                Side.Server -> ks.get().inner.setDecrypter(secret, common)
-            }
-            if (common.isQuic()) common.quic.earlySecret = secret else secret.close()
+    public open fun clientEarlyTrafficSecret(hsHash: Output, keyLog: KeyLog, clientRandom: UByteArray, common: CommonState) {
+        val clientEarlyTrafficSecret = this.ks.deriveLoggedSecret(SecretKind.ClientEarlyTrafficSecret, hsHash.asRef(), keyLog, clientRandom)
+        when (common.side) {
+            Side.Client -> this.ks.setEncrypter(clientEarlyTrafficSecret, common)
+            Side.Server -> this.ks.setDecrypter(clientEarlyTrafficSecret, common)
+        }
+        if (common.isQuic()) {
+            // If 0-RTT should be rejected, this will be clobbered by ExtensionProcessing
+            // before the application can see.
+            common.quic.earlySecret = clientEarlyTrafficSecret
         }
     }
 
-    internal fun resumptionPskBinderKeyAndSignVerifyData(hsHash: Output): Tag = ks.get().deriveForEmptyHash(SecretKind.ResumptionPskBinderKey).use { ks.get().inner.signVerifyData(it, hsHash) }
+    public open fun resumptionPskBinderKeyAndSignVerifyData(hsHash: Output): Tag {
+        val resumptionPskBinderKey = this.ks.deriveForEmptyHash(SecretKind.ResumptionPskBinderKey)
+        return this.ks.signVerifyData(resumptionPskBinderKey, hsHash)
+    }
 
     public companion object {
-        internal fun new(suite: Tls13CipherSuite, secret: List<UByte>): KeyScheduleEarly = KeyScheduleEarly(KeySchedule.new(suite, secret))
+        public fun new(suite: Tls13CipherSuite, secret: List<UByte>): KeyScheduleEarly = KeyScheduleEarly(ks = KeySchedule.new(suite, secret))
     }
 }
 
@@ -103,12 +109,9 @@ internal class KeyScheduleEarly private constructor(
  *    Derive-Secret(., "derived", "")
  * ```
  */
-internal class KeySchedulePreHandshake private constructor(
-    ks: KeySchedule,
-) : AutoCloseable {
-    private val ks = OwnedValue(ks)
-    override fun close() = ks.close()
-
+public open class KeySchedulePreHandshake(
+    public var ks: KeySchedule,
+) {
     /**
      * `sharedSecret` is the "(EC)DHE" secret input to
      * "HKDF-Extract":
@@ -117,29 +120,24 @@ internal class KeySchedulePreHandshake private constructor(
      * (EC)DHE -> HKDF-Extract = Handshake Secret
      * ```
      */
-
-    internal fun intoHandshake(sharedSecret: SharedSecret): KeyScheduleHandshakeStart =
-        use {
-            sharedSecret.use { secret ->
-                transfer(ks.take()) { schedule ->
-                    schedule.inputSecret(secret.secretBytes())
-                    KeyScheduleHandshakeStart(schedule)
-                }
-            }
-        }
+    public open fun intoHandshake(sharedSecret: SharedSecret): KeyScheduleHandshakeStart {
+        this.ks.inputSecret(sharedSecret.secretBytes())
+        return KeyScheduleHandshakeStart(ks = this.ks)
+    }
 
     public companion object {
         /**
          * Creates a key schedule without a PSK.
          */
-
-        internal fun new(suite: Tls13CipherSuite): KeySchedulePreHandshake = KeySchedulePreHandshake(KeySchedule.newWithEmptySecret(suite))
+        public fun new(suite: Tls13CipherSuite): KeySchedulePreHandshake = KeySchedulePreHandshake(ks = KeySchedule.newWithEmptySecret(suite))
 
         /**
          * Creates a key schedule with a PSK.
          */
-
-        internal fun from(early: KeyScheduleEarly): KeySchedulePreHandshake = early.use { KeySchedulePreHandshake(it.takeSchedule()) }
+        public fun from(structArg0: KeyScheduleEarly): KeySchedulePreHandshake {
+            val ks = structArg0.ks
+            return KeySchedulePreHandshake(ks = ks)
+        }
     }
 }
 
@@ -148,139 +146,128 @@ internal class KeySchedulePreHandshake private constructor(
  *
  * Created by [KeySchedulePreHandshake].
  */
-internal class KeyScheduleHandshakeStart internal constructor(
-    ks: KeySchedule,
-) : AutoCloseable {
-    private val ks = OwnedValue(ks)
-    override fun close() = ks.close()
-
-    internal fun deriveClientHandshakeSecrets(earlyDataEnabled: Boolean, hsHash: Output, suite: Tls13CipherSuite, keyLog: KeyLog, clientRandom: UByteArray, common: CommonState): KeyScheduleHandshake {
+public open class KeyScheduleHandshakeStart(
+    public var ks: KeySchedule,
+) {
+    public open fun deriveClientHandshakeSecrets(earlyDataEnabled: Boolean, hsHash: Output, suite: Tls13CipherSuite, keyLog: KeyLog, clientRandom: UByteArray, common: CommonState): KeyScheduleHandshake {
         check(common.side == Side.Client)
-        // Suite might have changed due to resumption.
-        ks.get().inner = KeyScheduleSuite(suite)
-        return transfer(intoHandshake(hsHash, keyLog, clientRandom, common)) { next ->
-            next.schedule.inner.setDecrypter(next.serverHandshakeTrafficSecret, common)
-            if (!earlyDataEnabled) next.schedule.inner.setEncrypter(next.clientHandshakeTrafficSecret, common)
-            next
+        // Suite might have changed due to resumption
+        this.ks.inner = suite.into()
+        val new = this.intoHandshake(hsHash, keyLog, clientRandom, common)
+        // Decrypt with the peer's key, encrypt with our own key
+        new.ks.setDecrypter(new.serverHandshakeTrafficSecret, common)
+        if (!earlyDataEnabled) {
+            // Set the client encryption key for handshakes if early data is not used
+            new.ks.setEncrypter(new.clientHandshakeTrafficSecret, common)
         }
+        return new
     }
 
-    internal fun deriveServerHandshakeSecrets(hsHash: Output, keyLog: KeyLog, clientRandom: UByteArray, common: CommonState): KeyScheduleHandshake {
+    public open fun deriveServerHandshakeSecrets(hsHash: Output, keyLog: KeyLog, clientRandom: UByteArray, common: CommonState): KeyScheduleHandshake {
         check(common.side == Side.Server)
-        return transfer(intoHandshake(hsHash, keyLog, clientRandom, common)) { next ->
-            next.schedule.inner.setEncrypter(next.serverHandshakeTrafficSecret, common)
-            next
-        }
+        val new = this.intoHandshake(hsHash, keyLog, clientRandom, common)
+        // Set up to encrypt with handshake secrets, but decrypt with earlyData keys.
+        // If not doing earlyData after all, this is corrected later to the handshake
+        // keys (now stored in keySchedule).
+        new.ks.setEncrypter(new.serverHandshakeTrafficSecret, common)
+        return new
     }
 
-    internal fun serverEchConfirmationSecret(clientHelloInnerRandom: List<UByte>, hsHash: Output): UByteArray =
-        hkdfExpandLabel(
-            ks
-                .get()
-                .inner.suite.hkdfProvider
-                .extractFromSecret(null, clientHelloInnerRandom),
-            SecretKind.ServerEchConfirmationSecret.toBytes(),
-            hsHash.asRef(),
-            8,
-        ).asUByteArray()
+    public open fun serverEchConfirmationSecret(clientHelloInnerRandom: List<UByte>, hsHash: Output): UByteArray {
+        //
+        // Per ietf-tls-esni-17 section 7.2:
+        // <https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-17#section-7.2>
+        // acceptConfirmation = HKDF-Expand-Label(
+        // HKDF-Extract(0, ClientHelloInner.random),
+        // "ech accept confirmation",
+        // transcriptEchConf,8)
+        //
+        return hkdfExpandLabel(this.ks.suite.hkdfProvider.extractFromSecret(null, clientHelloInnerRandom).asRef(), SecretKind.ServerEchConfirmationSecret.toBytes(), hsHash.asRef())
+    }
 
-    private fun intoHandshake(hsHash: Output, keyLog: KeyLog, clientRandom: UByteArray, common: CommonState): KeyScheduleHandshake =
-        use {
-            transfer(ks.take()) { schedule ->
-                transfer(schedule.deriveLoggedSecret(SecretKind.ClientHandshakeTrafficSecret, hsHash, keyLog, clientRandom)) { client ->
-                    transfer(schedule.deriveLoggedSecret(SecretKind.ServerHandshakeTrafficSecret, hsHash, keyLog, clientRandom)) { server ->
-                        if (common.isQuic()) common.quic.hsSecrets = quicSecrets(client, server, schedule.inner, common)
-                        KeyScheduleHandshake(schedule, client, server)
-                    }
-                }
-            }
+    public open fun intoHandshake(hsHash: Output, keyLog: KeyLog, clientRandom: UByteArray, common: CommonState): KeyScheduleHandshake {
+        // Use an empty handshake hash for the initial handshake.
+        val clientSecret = this.ks.deriveLoggedSecret(SecretKind.ClientHandshakeTrafficSecret, hsHash.asRef(), keyLog, clientRandom)
+        val serverSecret = this.ks.deriveLoggedSecret(SecretKind.ServerHandshakeTrafficSecret, hsHash.asRef(), keyLog, clientRandom)
+        if (common.isQuic()) {
+            common.quic.hsSecrets = Secrets.new(clientSecret.clone(), serverSecret.clone(), this.ks.suite, this.ks.suite.quic.unwrap(), common.side, common.quic.version)
         }
+        return KeyScheduleHandshake(ks = this.ks, clientHandshakeTrafficSecret = clientSecret, serverHandshakeTrafficSecret = serverSecret)
+    }
+
+    public companion object
 }
 
-internal class KeyScheduleHandshake internal constructor(
-    ks: KeySchedule,
-    client: OkmBlock,
-    server: OkmBlock,
-) : AutoCloseable {
-    private val ownedSchedule = OwnedValue(ks)
-    private val client = OwnedValue(client)
-    private val server = OwnedValue(server)
-    internal val schedule get() = ownedSchedule.get()
-    internal val clientHandshakeTrafficSecret get() = client.get()
-    internal val serverHandshakeTrafficSecret get() = server.get()
-    override fun close() = closeAll(ownedSchedule, client, server)
+public open class KeyScheduleHandshake(
+    public var ks: KeySchedule,
+    public var clientHandshakeTrafficSecret: OkmBlock,
+    public var serverHandshakeTrafficSecret: OkmBlock,
+) {
+    public open fun signServerFinish(hsHash: Output): Tag = this.ks.signFinish(this.serverHandshakeTrafficSecret, hsHash)
 
-    internal fun signServerFinish(hsHash: Output): Tag = schedule.inner.signFinish(serverHandshakeTrafficSecret, hsHash)
-
-    internal fun setHandshakeEncrypter(common: CommonState) {
+    public open fun setHandshakeEncrypter(common: CommonState) {
         check(common.side == Side.Client)
-        schedule.inner.setEncrypter(clientHandshakeTrafficSecret, common)
+        this.ks.setEncrypter(this.clientHandshakeTrafficSecret, common)
     }
 
-    internal fun setHandshakeDecrypter(skipRequested: Int?, common: CommonState) {
+    public open fun setHandshakeDecrypter(skipRequested: Int?, common: CommonState) {
         check(common.side == Side.Server)
-        if (skipRequested == null) {
-            schedule.inner.setDecrypter(clientHandshakeTrafficSecret, common)
-        } else {
-            common.recordLayer.setMessageDecrypterWithTrialDecryption(schedule.inner.deriveDecrypter(clientHandshakeTrafficSecret), skipRequested)
+        val secret = this.clientHandshakeTrafficSecret
+        when (skipRequested) {
+            null -> this.ks.setDecrypter(secret, common)
+            else -> {
+                val maxEarlyDataSize = skipRequested
+                common.recordLayer.setMessageDecrypterWithTrialDecryption(this.ks.deriveDecrypter(this.clientHandshakeTrafficSecret), maxEarlyDataSize)
+            }
         }
     }
 
-    internal fun intoTrafficWithClientFinishedPending(hsHash: Output, keyLog: KeyLog, clientRandom: UByteArray, common: CommonState): KeyScheduleTrafficWithClientFinishedPending =
-        use {
-            check(common.side == Side.Server)
-            transfer(KeyScheduleBeforeFinished.new(ownedSchedule.take(), hsHash, keyLog, clientRandom)) { next ->
-                next.schedule.inner.setEncrypter(next.serverSecret, common)
-                if (common.isQuic()) common.quic.trafficSecrets = quicSecrets(next.clientSecret, next.serverSecret, next.schedule.inner, common)
-                KeyScheduleTrafficWithClientFinishedPending(client.take(), next)
-            }
+    public open fun intoTrafficWithClientFinishedPending(hsHash: Output, keyLog: KeyLog, clientRandom: UByteArray, common: CommonState): KeyScheduleTrafficWithClientFinishedPending {
+        check(common.side == Side.Server)
+        val beforeFinished = KeyScheduleBeforeFinished.new(this.ks, hsHash, keyLog, clientRandom)
+        val (clientSecret, serverSecret) = Pair(beforeFinished.currentClientTrafficSecret, beforeFinished.currentServerTrafficSecret)
+        beforeFinished.ks.setEncrypter(serverSecret, common)
+        if (common.isQuic()) {
+            common.quic.trafficSecrets = Secrets.new(clientSecret.clone(), serverSecret.clone(), beforeFinished.ks.suite, beforeFinished.ks.suite.quic.unwrap(), common.side, common.quic.version)
         }
+        return KeyScheduleTrafficWithClientFinishedPending(handshakeClientTrafficSecret = this.clientHandshakeTrafficSecret, beforeFinished = beforeFinished)
+    }
 
-    internal fun intoPreFinishedClientTraffic(preFinishedHash: Output, handshakeHash: Output, keyLog: KeyLog, clientRandom: UByteArray): ClientBeforeFinishedAndTag =
-        use {
-            transfer(KeyScheduleBeforeFinished.new(ownedSchedule.take(), preFinishedHash, keyLog, clientRandom)) { next ->
-                val tag = next.schedule.inner.signFinish(clientHandshakeTrafficSecret, handshakeHash)
-                ClientBeforeFinishedAndTag(KeyScheduleClientBeforeFinished(next), tag)
-            }
-        }
+    public open fun intoPreFinishedClientTraffic(preFinishedHash: Output, handshakeHash: Output, keyLog: KeyLog, clientRandom: UByteArray): Pair<KeyScheduleClientBeforeFinished, Tag> {
+        val beforeFinished = KeyScheduleBeforeFinished.new(this.ks, preFinishedHash, keyLog, clientRandom)
+        val tag = beforeFinished.ks.signFinish(this.clientHandshakeTrafficSecret, handshakeHash)
+        return Pair(KeyScheduleClientBeforeFinished(beforeFinished), tag)
+    }
+
+    public companion object
 }
 
 /**
  * Keys derived (but not installed) before client's Finished message.
  */
-internal class KeyScheduleBeforeFinished private constructor(
-    ks: KeySchedule,
-    client: OkmBlock,
-    server: OkmBlock,
-    exporter: OkmBlock,
-) : AutoCloseable {
-    private val ks = OwnedValue(ks)
-    private val client = OwnedValue(client)
-    private val server = OwnedValue(server)
-    private val exporter = OwnedValue(exporter)
-    internal val schedule get() = ks.get()
-    internal val clientSecret get() = client.get()
-    internal val serverSecret get() = server.get()
-    override fun close() = closeAll(ks, client, server, exporter)
-
-    internal fun intoTraffic(hsHash: Output): TrafficAndResumption =
-        use {
-            transfer(schedule.derive(SecretKind.ResumptionMasterSecret, hsHash.asRef())) { rms ->
-                val inner = schedule.inner
-                TrafficAndResumption(KeyScheduleTraffic(inner, client.take(), server.take(), exporter.take()), KeyScheduleResumption(inner, rms))
-            }
-        }
+public open class KeyScheduleBeforeFinished(
+    public var ks: KeySchedule,
+    public var currentClientTrafficSecret: OkmBlock,
+    public var currentServerTrafficSecret: OkmBlock,
+    public var currentExporterSecret: OkmBlock,
+) {
+    public open fun intoTraffic(hsHash: Output): Pair<KeyScheduleTraffic, KeyScheduleResumption> {
+        val ks = this.ks
+        val currentClientTrafficSecret = this.currentClientTrafficSecret
+        val currentServerTrafficSecret = this.currentServerTrafficSecret
+        val currentExporterSecret = this.currentExporterSecret
+        val resumptionMasterSecret = ks.derive(SecretKind.ResumptionMasterSecret, hsHash.asRef())
+        return Pair(KeyScheduleTraffic(ks = ks.inner, currentClientTrafficSecret = currentClientTrafficSecret, currentServerTrafficSecret = currentServerTrafficSecret, currentExporterSecret = currentExporterSecret), KeyScheduleResumption(ks = ks.inner, resumptionMasterSecret = resumptionMasterSecret))
+    }
 
     public companion object {
-        internal fun new(ks: KeySchedule, hsHash: Output, keyLog: KeyLog, clientRandom: UByteArray): KeyScheduleBeforeFinished =
-            transfer(ks) { schedule ->
-                schedule.inputEmpty()
-                transfer(schedule.deriveLoggedSecret(SecretKind.ClientApplicationTrafficSecret, hsHash, keyLog, clientRandom)) { client ->
-                    transfer(schedule.deriveLoggedSecret(SecretKind.ServerApplicationTrafficSecret, hsHash, keyLog, clientRandom)) { server ->
-                        transfer(schedule.deriveLoggedSecret(SecretKind.ExporterMasterSecret, hsHash, keyLog, clientRandom)) { exporter -> KeyScheduleBeforeFinished(schedule, client, server, exporter) }
-                    }
-                }
-            }
+        public fun new(ks: KeySchedule, hsHash: Output, keyLog: KeyLog, clientRandom: UByteArray): KeyScheduleBeforeFinished {
+            ks.inputEmpty()
+            val currentClientTrafficSecret = ks.deriveLoggedSecret(SecretKind.ClientApplicationTrafficSecret, hsHash.asRef(), keyLog, clientRandom)
+            val currentServerTrafficSecret = ks.deriveLoggedSecret(SecretKind.ServerApplicationTrafficSecret, hsHash.asRef(), keyLog, clientRandom)
+            val currentExporterSecret = ks.deriveLoggedSecret(SecretKind.ExporterMasterSecret, hsHash.asRef(), keyLog, clientRandom)
+            return KeyScheduleBeforeFinished(ks = ks, currentClientTrafficSecret = currentClientTrafficSecret, currentServerTrafficSecret = currentServerTrafficSecret, currentExporterSecret = currentExporterSecret)
+        }
     }
 }
 
@@ -291,20 +278,28 @@ internal class KeyScheduleBeforeFinished private constructor(
  * none of the final traffic secrets are installed yet.  After the finished
  * message is sent, `intoTraffic()` does that.
  */
-internal class KeyScheduleClientBeforeFinished internal constructor(
-    value: KeyScheduleBeforeFinished,
-) : AutoCloseable {
-    private val owned = OwnedValue(value)
-    override fun close() = owned.close()
-    internal fun intoTraffic(common: CommonState, hsHash: Output): TrafficAndResumption =
-        use {
-            check(common.side == Side.Client)
-            val next = owned.get()
-            next.schedule.inner.setDecrypter(next.serverSecret, common)
-            next.schedule.inner.setEncrypter(next.clientSecret, common)
-            if (common.isQuic()) common.quic.trafficSecrets = quicSecrets(next.clientSecret, next.serverSecret, next.schedule.inner, common)
-            next.intoTraffic(hsHash)
+public open class KeyScheduleClientBeforeFinished(
+    public var value: KeyScheduleBeforeFinished,
+) {
+    public var field0: KeyScheduleBeforeFinished
+        get() = value
+        set(v) {
+            value = v
         }
+
+    public open fun intoTraffic(common: CommonState, hsHash: Output): Pair<KeyScheduleTraffic, KeyScheduleResumption> {
+        val next = this.value
+        check(common.side == Side.Client)
+        val (clientSecret, serverSecret) = Pair(next.currentClientTrafficSecret, next.currentServerTrafficSecret)
+        next.ks.setDecrypter(serverSecret, common)
+        next.ks.setEncrypter(clientSecret, common)
+        if (common.isQuic()) {
+            common.quic.trafficSecrets = Secrets.new(clientSecret.clone(), serverSecret.clone(), next.ks.suite, next.ks.suite.quic.unwrap(), common.side, common.quic.version)
+        }
+        return next.intoTraffic(hsHash)
+    }
+
+    public companion object
 }
 
 /**
@@ -312,103 +307,102 @@ internal class KeyScheduleClientBeforeFinished internal constructor(
  * finished verifyData. The traffic stage key schedule can be extracted from it
  * through signing the client finished hash.
  */
-internal class KeyScheduleTrafficWithClientFinishedPending internal constructor(
-    handshakeClientTrafficSecret: OkmBlock,
-    beforeFinished: KeyScheduleBeforeFinished,
-) : AutoCloseable {
-    private val handshake = OwnedValue(handshakeClientTrafficSecret)
-    private val before = OwnedValue(beforeFinished)
-    override fun close() = closeAll(handshake, before)
-
-    internal fun updateDecrypter(common: CommonState) {
+public open class KeyScheduleTrafficWithClientFinishedPending(
+    public var handshakeClientTrafficSecret: OkmBlock,
+    public var beforeFinished: KeyScheduleBeforeFinished,
+) {
+    public open fun updateDecrypter(common: CommonState) {
         check(common.side == Side.Server)
-        before
-            .get()
-            .schedule.inner
-            .setDecrypter(handshake.get(), common)
+        this.beforeFinished.ks.setDecrypter(this.handshakeClientTrafficSecret, common)
     }
 
-    internal fun signClientFinish(hsHash: Output, common: CommonState): BeforeFinishedAndTag =
-        use {
-            check(common.side == Side.Server)
-            val next = before.get()
-            transfer(next.schedule.inner.signFinish(handshake.get(), hsHash)) { tag ->
-                // Install keying to read future messages, after signing with the handshake key.
-                next.schedule.inner.setDecrypter(next.clientSecret, common)
-                BeforeFinishedAndTag(before.take(), tag)
-            }
-        }
+    public open fun signClientFinish(hsHash: Output, common: CommonState): Pair<KeyScheduleBeforeFinished, Tag> {
+        check(common.side == Side.Server)
+        val tag = this.beforeFinished.ks.signFinish(this.handshakeClientTrafficSecret, hsHash)
+        // Install keying to read future messages.
+        this.beforeFinished.ks.setDecrypter(this.beforeFinished.currentClientTrafficSecret, common)
+        return Pair(this.beforeFinished, tag)
+    }
+
+    public companion object
 }
 
 /**
  * KeySchedule during traffic stage.  All traffic & exporter keys are guaranteed
  * to be available.
  */
-internal class KeyScheduleTraffic internal constructor(
-    internal val ks: KeyScheduleSuite,
-    client: OkmBlock,
-    server: OkmBlock,
-    exporter: OkmBlock,
-) : AutoCloseable {
-    private val client = OwnedValue(client)
-    private val server = OwnedValue(server)
-    private val exporter = OwnedValue(exporter)
-    override fun close() = closeAll(client, server, exporter)
-
-    internal fun updateEncrypterAndNotify(common: CommonState) {
-        nextApplicationTrafficSecret(common.side).use { secret ->
-            common.enqueueKeyUpdateNotification()
-            ks.setEncrypter(secret, common)
-        }
+public open class KeyScheduleTraffic(
+    public var ks: KeyScheduleSuite,
+    public var currentClientTrafficSecret: OkmBlock,
+    public var currentServerTrafficSecret: OkmBlock,
+    public var currentExporterSecret: OkmBlock,
+) {
+    public open fun updateEncrypterAndNotify(common: CommonState) {
+        val secret = this.nextApplicationTrafficSecret(common.side)
+        common.enqueueKeyUpdateNotification()
+        this.ks.setEncrypter(secret, common)
     }
 
-    internal fun requestKeyUpdateAndUpdateEncrypter(common: CommonState): Result<Unit> {
-        client.get()
-        server.get()
-        exporter.get()
-        common.checkAlignedHandshake().getOrElse { return Result.failure(it) }
-        common.sendMsgEncrypt(PlainMessage.from(Message.buildKeyUpdateRequest()))
-        nextApplicationTrafficSecret(common.side).use { ks.setEncrypter(it, common) }
-        return Result.success(Unit)
+    public open fun requestKeyUpdateAndUpdateEncrypter(common: CommonState): Result<Unit, Error> {
+        when (val tryResult = common.checkAlignedHandshake()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Unit, Error>(tryResult.errValue()) }
+        common.sendMsgEncrypt(Message.buildKeyUpdateRequest().into())
+        val secret = this.nextApplicationTrafficSecret(common.side)
+        this.ks.setEncrypter(secret, common)
+        return Result.Ok<Unit, Error>(Unit)
     }
 
-    internal fun updateDecrypter(common: CommonState) {
-        nextApplicationTrafficSecret(common.side.peer()).use { ks.setDecrypter(it, common) }
+    public open fun updateDecrypter(common: CommonState) {
+        val secret = this.nextApplicationTrafficSecret(common.side.peer())
+        this.ks.setDecrypter(secret, common)
     }
 
-    internal fun nextApplicationTrafficSecret(side: Side): OkmBlock {
-        val slot = if (side == Side.Client) client else server
-        return transfer(ks.deriveNext(slot.get())) { secret ->
-            slot.replace(secret.clone())
-            secret
-        }
+    public open fun nextApplicationTrafficSecret(side: Side): OkmBlock {
+        val current =
+            when (side) {
+                Side.Client -> this.currentClientTrafficSecret
+                Side.Server -> this.currentServerTrafficSecret
+            }
+        val secret = this.ks.deriveNext(current)
+        current = secret.clone()
+        return secret
     }
 
-    internal fun exportKeyingMaterial(out: ByteArray, label: List<UByte>, context: List<UByte>?): Result<Unit> = ks.exportKeyingMaterial(exporter.get(), out, label, context)
+    public open fun exportKeyingMaterial(out: MutableList<UByte>, label: List<UByte>, context: List<UByte>?): Result<Unit, Error> = this.ks.exportKeyingMaterial(this.currentExporterSecret, out, label, context)
 
-    internal fun refreshTrafficSecret(side: Side): Result<ConnectionTrafficSecrets> = nextApplicationTrafficSecret(side).use { secret -> ks.extract(secret) }
-
-    internal fun extractSecrets(side: Side): Result<PartiallyExtractedSecrets> {
-        val clientSecrets = ks.extract(client.get()).getOrElse { return Result.failure(it) }
-        return transfer(clientSecrets) { clientSecret ->
-            val serverSecrets =
-                ks.extract(server.get()).getOrElse {
-                    clientSecret.close()
-                    return Result.failure(it)
-                }
-            Result.success(if (side == Side.Client) PartiallyExtractedSecrets(clientSecret, serverSecrets) else PartiallyExtractedSecrets(serverSecrets, clientSecret))
-        }
+    public open fun refreshTrafficSecret(side: Side): Result<ConnectionTrafficSecrets, Error> {
+        val secret = this.nextApplicationTrafficSecret(side)
+        val (key, iv) = expandSecret(secret, this.ks.suite.hkdfProvider, this.ks.suite.aeadAlg.keyLen())
+        return Result.Ok<ConnectionTrafficSecrets, Error>(when (val tryResult = this.ks.suite.aeadAlg.extractKeys(key, iv)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<ConnectionTrafficSecrets, Error>(tryResult.errValue()) })
     }
+
+    public open fun extractSecrets(side: Side): Result<PartiallyExtractedSecrets, Error> {
+        val (clientKey, clientIv) = expandSecret(this.currentClientTrafficSecret, this.ks.suite.hkdfProvider, this.ks.suite.aeadAlg.keyLen())
+        val (serverKey, serverIv) = expandSecret(this.currentServerTrafficSecret, this.ks.suite.hkdfProvider, this.ks.suite.aeadAlg.keyLen())
+        val clientSecrets = when (val tryResult = this.ks.suite.aeadAlg.extractKeys(clientKey, clientIv)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<PartiallyExtractedSecrets, Error>(tryResult.errValue()) }
+        val serverSecrets = when (val tryResult = this.ks.suite.aeadAlg.extractKeys(serverKey, serverIv)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<PartiallyExtractedSecrets, Error>(tryResult.errValue()) }
+        val (tx, rx) =
+            when (side) {
+                Side.Client -> Pair(clientSecrets, serverSecrets)
+                Side.Server -> Pair(serverSecrets, clientSecrets)
+            }
+        return Result.Ok<PartiallyExtractedSecrets, Error>(PartiallyExtractedSecrets(tx = tx, rx = rx))
+    }
+
+    public companion object
 }
 
-internal class KeyScheduleResumption internal constructor(
-    private val ks: KeyScheduleSuite,
-    resumptionMasterSecret: OkmBlock,
-) : AutoCloseable {
-    private val secret = OwnedValue(resumptionMasterSecret)
-    override fun close() = secret.close()
+public open class KeyScheduleResumption(
+    public var ks: KeyScheduleSuite,
+    public var resumptionMasterSecret: OkmBlock,
+) {
+    public open fun deriveTicketPsk(nonce: List<UByte>): OkmBlock = this.ks.deriveTicketPsk(this.resumptionMasterSecret, nonce)
 
-    internal fun deriveTicketPsk(nonce: List<UByte>): OkmBlock = ks.deriveTicketPsk(secret.get(), nonce)
+    public companion object
+}
+
+public fun expandSecret(secret: OkmBlock, hkdf: Hkdf, aeadKeyLen: Int): Pair<AeadKey, Iv> {
+    val expander = hkdf.expanderForOkm(secret)
+    return Pair(hkdfExpandLabelAeadKey(expander.asRef(), aeadKeyLen, "key".encodeToByteArray().map { it.toUByte() }, listOf()), hkdfExpandLabel(expander.asRef(), "iv".encodeToByteArray().map { it.toUByte() }, listOf()))
 }
 
 /**
@@ -416,15 +410,10 @@ internal class KeyScheduleResumption internal constructor(
  * the type of hash.  This isn't used directly; but only through the
  * typestates.
  */
-internal class KeySchedule private constructor(
-    current: HkdfExpander,
-    internal var inner: KeyScheduleSuite,
-) : AutoCloseable {
-    private var current: HkdfExpander? = current
-    override fun close() {
-        current = null
-    }
-
+public open class KeySchedule(
+    public var current: HkdfExpander,
+    public var inner: KeyScheduleSuite,
+) {
     /**
      * Input the empty secret.
      *
@@ -432,17 +421,17 @@ internal class KeySchedule private constructor(
      * 0-value consisting of a string of Hash.length bytes set
      * to zeros is used."
      */
-
-    internal fun inputEmpty() {
-        deriveForEmptyHash(SecretKind.DerivedSecret).use { salt -> current = inner.suite.hkdfProvider.extractFromZeroIkm(salt.asRef()) }
+    public open fun inputEmpty() {
+        val salt = this.deriveForEmptyHash(SecretKind.DerivedSecret)
+        this.current = this.suite.hkdfProvider.extractFromZeroIkm(salt.asRef())
     }
 
     /**
      * Input the given secret.
      */
-
-    internal fun inputSecret(secret: List<UByte>) {
-        deriveForEmptyHash(SecretKind.DerivedSecret).use { salt -> current = inner.suite.hkdfProvider.extractFromSecret(salt.asRef(), secret) }
+    public open fun inputSecret(secret: List<UByte>) {
+        val salt = this.deriveForEmptyHash(SecretKind.DerivedSecret)
+        this.current = this.suite.hkdfProvider.extractFromSecret(salt.asRef(), secret)
     }
 
     /**
@@ -454,16 +443,15 @@ internal class KeySchedule private constructor(
      * ```
      * where `hsHash` is `Messages`.
      */
+    public open fun derive(kind: SecretKind, hsHash: List<UByte>): OkmBlock = hkdfExpandLabelBlock(this.current.asRef(), kind.toBytes(), hsHash)
 
-    internal fun derive(kind: SecretKind, hsHash: List<UByte>): OkmBlock = hkdfExpandLabelBlock(checkNotNull(current) { "key schedule has been closed" }, kind.toBytes(), hsHash)
-
-    internal fun deriveLoggedSecret(kind: SecretKind, hsHash: Output, keyLog: KeyLog, clientRandom: UByteArray): OkmBlock {
-        require(clientRandom.size == 32)
-        return transfer(derive(kind, hsHash.asRef())) { output ->
-            val label = checkNotNull(kind.logLabel()) { "not a loggable secret" }
-            if (keyLog.willLog(label)) keyLog.log(label, clientRandom.asList(), output.asRef())
-            output
+    public open fun deriveLoggedSecret(kind: SecretKind, hsHash: List<UByte>, keyLog: KeyLog, clientRandom: UByteArray): OkmBlock {
+        val output = this.derive(kind, hsHash)
+        val logLabel = (kind.logLabel() ?: error("not a loggable secret"))
+        if (keyLog.willLog(logLabel)) {
+            keyLog.log(logLabel, clientRandom, output.asRef())
         }
+        return output
     }
 
     /**
@@ -481,26 +469,21 @@ internal class KeySchedule private constructor(
      * - `SecretKind.ResumptionPSKBinderKey`
      * - `SecretKind.DerivedSecret`
      */
-
-    internal fun deriveForEmptyHash(kind: SecretKind): OkmBlock {
-        val hp = inner.suite.common.hashProvider
-        val emptyHash = hp.algorithm().hashForEmptyInput() ?: hp.start().finish()
-        return derive(kind, emptyHash.asRef())
+    public open fun deriveForEmptyHash(kind: SecretKind): OkmBlock {
+        val hp = this.suite.common.hashProvider
+        val emptyHash = hp.algorithm().hashForEmptyInput().unwrapOrElse({ hp.start().finish() })
+        return this.derive(kind, emptyHash.asRef())
     }
 
-    internal fun suite(): Tls13CipherSuite {
-        check(current != null)
-        return inner.suite
-    }
+    public open fun deref(): KeyScheduleSuite = this.inner
 
     public companion object {
-        internal fun new(suite: Tls13CipherSuite, secret: List<UByte>): KeySchedule = KeySchedule(suite.hkdfProvider.extractFromSecret(null, secret), KeyScheduleSuite(suite))
+        public fun new(suite: Tls13CipherSuite, secret: List<UByte>): KeySchedule = KeySchedule(current = suite.hkdfProvider.extractFromSecret(null, secret), inner = suite.into())
 
         /**
          * Creates a key schedule without a PSK.
          */
-
-        internal fun newWithEmptySecret(suite: Tls13CipherSuite): KeySchedule = KeySchedule(suite.hkdfProvider.extractFromZeroIkm(null), KeyScheduleSuite(suite))
+        public fun newWithEmptySecret(suite: Tls13CipherSuite): KeySchedule = KeySchedule(current = suite.hkdfProvider.extractFromZeroIkm(null), inner = suite.into())
     }
 }
 
@@ -508,35 +491,27 @@ internal class KeySchedule private constructor(
  * This is a component part of `KeySchedule`, and groups operations
  * that do not depend on the root key schedule secret.
  */
-internal class KeyScheduleSuite internal constructor(
-    internal val suite: Tls13CipherSuite,
+public open class KeyScheduleSuite(
+    public var suite: Tls13CipherSuite,
 ) {
-    internal fun setEncrypter(secret: OkmBlock, common: CommonState) {
-        val expander = suite.hkdfProvider.expanderForOkm(secret)
-        val key = deriveTrafficKey(expander, suite.aeadAlg)
-        val encrypter =
-            try {
-                suite.aeadAlg.encrypter(key, deriveTrafficIv(expander))
-            } catch (error: Throwable) {
-                key.close()
-                throw error
-            }
-        transfer(encrypter) { common.recordLayer.setMessageEncrypter(it, suite.common.confidentialityLimit) }
+    public open fun clone(): KeyScheduleSuite = KeyScheduleSuite(suite)
+
+    public open fun setEncrypter(secret: OkmBlock, common: CommonState) {
+        val expander = this.suite.hkdfProvider.expanderForOkm(secret)
+        val key = deriveTrafficKey(expander.asRef(), this.suite.aeadAlg)
+        val iv = deriveTrafficIv(expander.asRef())
+        common.recordLayer.setMessageEncrypter(this.suite.aeadAlg.encrypter(key, iv), this.suite.common.confidentialityLimit)
     }
 
-    internal fun setDecrypter(secret: OkmBlock, common: CommonState) {
-        transfer(deriveDecrypter(secret)) { common.recordLayer.setMessageDecrypter(it) }
+    public open fun setDecrypter(secret: OkmBlock, common: CommonState) {
+        common.recordLayer.setMessageDecrypter(this.deriveDecrypter(secret))
     }
 
-    internal fun deriveDecrypter(secret: OkmBlock): MessageDecrypter {
-        val expander = suite.hkdfProvider.expanderForOkm(secret)
-        val key = deriveTrafficKey(expander, suite.aeadAlg)
-        return try {
-            suite.aeadAlg.decrypter(key, deriveTrafficIv(expander))
-        } catch (error: Throwable) {
-            key.close()
-            throw error
-        }
+    public open fun deriveDecrypter(secret: OkmBlock): MessageDecrypter {
+        val expander = this.suite.hkdfProvider.expanderForOkm(secret)
+        val key = deriveTrafficKey(expander.asRef(), this.suite.aeadAlg)
+        val iv = deriveTrafficIv(expander.asRef())
+        return this.suite.aeadAlg.decrypter(key, iv)
     }
 
     /**
@@ -545,8 +520,7 @@ internal class KeyScheduleSuite internal constructor(
      *
      * See RFC 8446 section 4.4.4.
      */
-
-    internal fun signFinish(baseKey: OkmBlock, hsHash: Output): Tag = signVerifyData(baseKey, hsHash)
+    public open fun signFinish(baseKey: OkmBlock, hsHash: Output): Tag = this.signVerifyData(baseKey, hsHash)
 
     /**
      * Sign the finished message consisting of `hsHash` using the key material
@@ -554,89 +528,183 @@ internal class KeyScheduleSuite internal constructor(
      *
      * See RFC 8446 section 4.4.4.
      */
-
-    internal fun signVerifyData(baseKey: OkmBlock, hsHash: Output): Tag {
-        val expander = suite.hkdfProvider.expanderForOkm(baseKey)
-        return hkdfExpandLabelBlock(expander, ascii("finished"), emptyList()).use { suite.hkdfProvider.hmacSign(it, hsHash.asRef()) }
+    public open fun signVerifyData(baseKey: OkmBlock, hsHash: Output): Tag {
+        val expander = this.suite.hkdfProvider.expanderForOkm(baseKey)
+        val hmacKey = hkdfExpandLabelBlock(expander.asRef(), "finished".encodeToByteArray().map { it.toUByte() }, listOf())
+        return this.suite.hkdfProvider.hmacSign(hmacKey, hsHash.asRef())
     }
 
     /**
      * Derive the next application traffic secret, returning it.
      */
-
-    internal fun deriveNext(baseKey: OkmBlock): OkmBlock = hkdfExpandLabelBlock(suite.hkdfProvider.expanderForOkm(baseKey), ascii("traffic upd"), emptyList())
+    public open fun deriveNext(baseKey: OkmBlock): OkmBlock {
+        val expander = this.suite.hkdfProvider.expanderForOkm(baseKey)
+        return hkdfExpandLabelBlock(expander.asRef(), "traffic upd".encodeToByteArray().map { it.toUByte() }, listOf())
+    }
 
     /**
      * Derive the PSK to use given a resumptionMasterSecret and
      * ticketNonce.
      */
-
-    internal fun deriveTicketPsk(rms: OkmBlock, nonce: List<UByte>): OkmBlock = hkdfExpandLabelBlock(suite.hkdfProvider.expanderForOkm(rms), ascii("resumption"), nonce)
-
-    internal fun exportKeyingMaterial(currentExporterSecret: OkmBlock, out: ByteArray, label: List<UByte>, context: List<UByte>?): Result<Unit> {
-        val hEmpty = suite.common.hashProvider.hash(emptyList())
-        val expander = suite.hkdfProvider.expanderForOkm(currentExporterSecret)
-        return hkdfExpandLabelBlock(expander, label, hEmpty.asRef()).use { secret ->
-            val hContext = suite.common.hashProvider.hash(context ?: emptyList())
-            hkdfExpandLabelSlice(suite.hkdfProvider.expanderForOkm(secret), ascii("exporter"), hContext.asRef(), out).fold({ Result.success(Unit) }, { Result.failure(Error.General("exporting too much")) })
-        }
+    public open fun deriveTicketPsk(rms: OkmBlock, nonce: List<UByte>): OkmBlock {
+        val expander = this.suite.hkdfProvider.expanderForOkm(rms)
+        return hkdfExpandLabelBlock(expander.asRef(), "resumption".encodeToByteArray().map { it.toUByte() }, nonce)
     }
 
-    internal fun extract(secret: OkmBlock): Result<ConnectionTrafficSecrets> =
-        expandSecret(secret, suite.hkdfProvider, suite.aeadAlg.keyLen()).use { material ->
-            val key = material.takeKey()
-            val result =
-                try {
-                    suite.aeadAlg.extractKeys(key, material.iv)
-                } catch (error: Throwable) {
-                    key.close()
-                    throw error
-                }
-            result.fold({ Result.success(it) }, { error ->
-                key.close()
-                Result.failure(if (error is UnsupportedOperationError) fromError(error) else error)
-            })
+    public open fun exportKeyingMaterial(currentExporterSecret: OkmBlock, out: MutableList<UByte>, label: List<UByte>, context: List<UByte>?): Result<Unit, Error> {
+        val secret = run {
+            val hEmpty = this.suite.common.hashProvider.hash(listOf())
+            val expander = this.suite.hkdfProvider.expanderForOkm(currentExporterSecret)
+            hkdfExpandLabelBlock(expander.asRef(), label, hEmpty.asRef())
         }
+        val hContext = this.suite.common.hashProvider.hash(run { val optRecv0 = context; val optDefault0 = listOf(); optRecv0 ?: optDefault0 })
+        val expander1 = this.suite.hkdfProvider.expanderForOkm(secret)
+        return hkdfExpandLabelSlice(expander1.asRef(), "exporter".encodeToByteArray().map { it.toUByte() }, hContext.asRef(), out).mapErr({ Error.General("exporting too much".toString()) })
+    }
+
     public companion object {
-        internal fun from(suite: Tls13CipherSuite): KeyScheduleSuite = KeyScheduleSuite(suite)
+        public fun from(suite: Tls13CipherSuite): KeyScheduleSuite = KeyScheduleSuite(suite = suite)
     }
+}
+
+/**
+ * [HKDF-Expand-Label] where the output is an AEAD key.
+ *
+ * [HKDF-Expand-Label]: <https://www.rfc-editor.org/rfc/rfc8446#section-7.1>
+ */
+public fun deriveTrafficKey(expander: HkdfExpander, aeadAlg: Tls13AeadAlgorithm): AeadKey = hkdfExpandLabelAeadKey(expander, aeadAlg.keyLen(), "key".encodeToByteArray().map { it.toUByte() }, listOf())
+
+/**
+ * [HKDF-Expand-Label] where the output is an IV.
+ *
+ * [HKDF-Expand-Label]: <https://www.rfc-editor.org/rfc/rfc8446#section-7.1>
+ */
+public fun deriveTrafficIv(expander: HkdfExpander): Iv = hkdfExpandLabel(expander, "iv".encodeToByteArray().map { it.toUByte() }, listOf())
+
+/**
+ * [HKDF-Expand-Label] where the output length is a compile-time constant, and therefore
+ * it is infallible.
+ *
+ * [HKDF-Expand-Label]: <https://www.rfc-editor.org/rfc/rfc8446#section-7.1>
+ */
+public inline fun <reified T> hkdfExpandLabel(expander: HkdfExpander, label: List<UByte>, context: List<UByte>, n: Int): T = hkdfExpandLabelInner(expander, label, context, n, { e, info -> expand(e, info, n) })
+
+/**
+ * [HKDF-Expand-Label] where the output is one block in size.
+ */
+public fun hkdfExpandLabelBlock(expander: HkdfExpander, label: List<UByte>, context: List<UByte>): OkmBlock =
+    hkdfExpandLabelInner(expander, label, context, expander.hashLen(), { e, info ->
+        e.expandBlock(info)
+    })
+
+/**
+ * [HKDF-Expand-Label] where the output is an AEAD key.
+ */
+public fun hkdfExpandLabelAeadKey(expander: HkdfExpander, keyLen: Int, label: List<UByte>, context: List<UByte>): AeadKey =
+    hkdfExpandLabelInner(expander, label, context, keyLen, { e, info ->
+        val key: AeadKey = expand(e, info)
+        key.withLength(keyLen)
+    })
+
+/**
+ * [HKDF-Expand-Label] where the output is a slice.
+ *
+ * This can fail because HKDF-Expand is limited in its maximum output length.
+ */
+public fun hkdfExpandLabelSlice(expander: HkdfExpander, label: List<UByte>, context: List<UByte>, output: MutableList<UByte>): Result<Unit, OutputLengthError> =
+    hkdfExpandLabelInner(expander, label, context, output.size, { e, info ->
+        e.expandSlice(info, output)
+    })
+
+public fun serverEchHrrConfirmationSecret(hkdfProvider: Hkdf, clientHelloInnerRandom: List<UByte>, hsHash: Output): UByteArray {
+    //
+    // Per ietf-tls-esni-17 section 7.2.1:
+    // <https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-17#section-7.2.1>
+    // hrrAcceptConfirmation = HKDF-Expand-Label(
+    // HKDF-Extract(0, ClientHelloInner1.random),
+    // "hrr ech accept confirmation",
+    // transcriptHrrEchConf,
+    // 8)
+    //
+    return hkdfExpandLabel(hkdfProvider.extractFromSecret(null, clientHelloInnerRandom).asRef(), SecretKind.ServerEchHrrConfirmationSecret.toBytes(), hsHash.asRef())
+}
+
+public fun <T> hkdfExpandLabelInner(expander: HkdfExpander, label: List<UByte>, context: List<UByte>, n: Int, f: (HkdfExpander, List<List<UByte>>) -> T): T {
+    val LABEL_PREFIX: List<UByte> = "tls13 ".encodeToByteArray().map { it.toUByte() }
+    val outputLen = UShort.toBeBytes(n.toUShort())
+    val labelLen = UByte.toBeBytes((LABEL_PREFIX.len() + label.size).toUByte())
+    val contextLen = UByte.toBeBytes(context.size.toUByte())
+    val info = listOf(outputLen, labelLen, LABEL_PREFIX, label, contextLen, context)
+    return f(expander, info)
 }
 
 /**
  * The kinds of secret we can extract from `KeySchedule`.
  */
-internal enum class SecretKind {
-    ResumptionPskBinderKey,
-    ClientEarlyTrafficSecret,
-    ClientHandshakeTrafficSecret,
-    ServerHandshakeTrafficSecret,
-    ClientApplicationTrafficSecret,
-    ServerApplicationTrafficSecret,
-    ExporterMasterSecret,
-    ResumptionMasterSecret,
-    DerivedSecret,
-    ServerEchConfirmationSecret,
-    ServerEchHrrConfirmationSecret,
-    ;
+public sealed class SecretKind {
+    public data object ResumptionPskBinderKey : SecretKind()
+    public data object ClientEarlyTrafficSecret : SecretKind()
+    public data object ClientHandshakeTrafficSecret : SecretKind()
+    public data object ServerHandshakeTrafficSecret : SecretKind()
+    public data object ClientApplicationTrafficSecret : SecretKind()
+    public data object ServerApplicationTrafficSecret : SecretKind()
+    public data object ExporterMasterSecret : SecretKind()
+    public data object ResumptionMasterSecret : SecretKind()
+    public data object DerivedSecret : SecretKind()
+    public data object ServerEchConfirmationSecret : SecretKind()
+    public data object ServerEchHrrConfirmationSecret : SecretKind()
 
-    public fun toBytes(): List<UByte> =
+    public fun rustEquals(other: SecretKind): Boolean = this == other
+
+    private fun kmDiscriminant(): Int =
         when (this) {
-            ResumptionPskBinderKey -> "res binder".map { it.code.toUByte() }
-            ClientEarlyTrafficSecret -> "c e traffic".map { it.code.toUByte() }
-            ClientHandshakeTrafficSecret -> "c hs traffic".map { it.code.toUByte() }
-            ServerHandshakeTrafficSecret -> "s hs traffic".map { it.code.toUByte() }
-            ClientApplicationTrafficSecret -> "c ap traffic".map { it.code.toUByte() }
-            ServerApplicationTrafficSecret -> "s ap traffic".map { it.code.toUByte() }
-            ExporterMasterSecret -> "exp master".map { it.code.toUByte() }
-            ResumptionMasterSecret -> "res master".map { it.code.toUByte() }
-            DerivedSecret -> "derived".map { it.code.toUByte() }
-            // https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#section-7.2
-            ServerEchConfirmationSecret -> "ech accept confirmation".map { it.code.toUByte() }
-            // https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#section-7.2.1
-            ServerEchHrrConfirmationSecret -> "hrr ech accept confirmation".map { it.code.toUByte() }
+        ResumptionPskBinderKey -> 0
+        ClientEarlyTrafficSecret -> 1
+        ClientHandshakeTrafficSecret -> 2
+        ServerHandshakeTrafficSecret -> 3
+        ClientApplicationTrafficSecret -> 4
+        ServerApplicationTrafficSecret -> 5
+        ExporterMasterSecret -> 6
+        ResumptionMasterSecret -> 7
+        DerivedSecret -> 8
+        ServerEchConfirmationSecret -> 9
+        ServerEchHrrConfirmationSecret -> 10
         }
 
-    public fun logLabel(): String? {
+    public fun toByte(): Byte = kmDiscriminant().toByte()
+
+    public fun toUByte(): UByte = kmDiscriminant().toUByte()
+
+    public fun toShort(): Short = kmDiscriminant().toShort()
+
+    public fun toUShort(): UShort = kmDiscriminant().toUShort()
+
+    public fun toInt(): Int = kmDiscriminant()
+
+    public fun toUInt(): UInt = kmDiscriminant().toUInt()
+
+    public fun toLong(): Long = kmDiscriminant().toLong()
+
+    public fun toULong(): ULong = kmDiscriminant().toULong()
+
+    public open fun toBytes(): List<UByte> =
+        when (this) {
+            ResumptionPskBinderKey -> "res binder".encodeToByteArray()
+            ClientEarlyTrafficSecret -> "c e traffic".encodeToByteArray()
+            ClientHandshakeTrafficSecret -> "c hs traffic".encodeToByteArray()
+            ServerHandshakeTrafficSecret -> "s hs traffic".encodeToByteArray()
+            ClientApplicationTrafficSecret -> "c ap traffic".encodeToByteArray()
+            ServerApplicationTrafficSecret -> "s ap traffic".encodeToByteArray()
+            ExporterMasterSecret -> "exp master".encodeToByteArray()
+            ResumptionMasterSecret -> "res master".encodeToByteArray()
+            DerivedSecret -> "derived".encodeToByteArray()
+            // https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#section-7.2
+            ServerEchConfirmationSecret -> "ech accept confirmation".encodeToByteArray()
+            // https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#section-7.2.1
+            ServerEchHrrConfirmationSecret -> "hrr ech accept confirmation".encodeToByteArray()
+        }
+
+    public open fun logLabel(): String? {
         return when (this) {
             ClientEarlyTrafficSecret -> "CLIENT_EARLY_TRAFFIC_SECRET"
             ClientHandshakeTrafficSecret -> "CLIENT_HANDSHAKE_TRAFFIC_SECRET"
@@ -649,187 +717,4 @@ internal enum class SecretKind {
             }
         }
     }
-}
-
-/** Keys expanded from one traffic secret; the key has a single owner. */
-internal class TrafficKeyMaterial(
-    key: AeadKey,
-    internal val iv: Iv,
-) : AutoCloseable {
-    private val ownedKey = OwnedValue(key)
-    internal fun takeKey(): AeadKey = ownedKey.take()
-    override fun close() = ownedKey.close()
-}
-internal fun expandSecret(secret: OkmBlock, hkdf: Hkdf, aeadKeyLen: Int): TrafficKeyMaterial {
-    val expander = hkdf.expanderForOkm(secret)
-    return transfer(hkdfExpandLabelAeadKey(expander, aeadKeyLen, ascii("key"), emptyList())) { key -> TrafficKeyMaterial(key, deriveTrafficIv(expander)) }
-}
-
-/** Ownership-bearing return values for consuming typestate transitions. */
-internal class TrafficAndResumption(
-    traffic: KeyScheduleTraffic,
-    resumption: KeyScheduleResumption,
-) : AutoCloseable {
-    private val traffic = OwnedValue(traffic)
-    private val resumption = OwnedValue(resumption)
-    internal fun takeTraffic(): KeyScheduleTraffic = traffic.take()
-    internal fun takeResumption(): KeyScheduleResumption = resumption.take()
-    override fun close() = closeAll(traffic, resumption)
-}
-internal class ClientBeforeFinishedAndTag(
-    state: KeyScheduleClientBeforeFinished,
-    tag: Tag,
-) : AutoCloseable {
-    private val state = OwnedValue(state)
-    private val tag = OwnedValue(tag)
-    internal fun takeState(): KeyScheduleClientBeforeFinished = state.take()
-    internal fun takeTag(): Tag = tag.take()
-    override fun close() = closeAll(state, tag)
-}
-internal class BeforeFinishedAndTag(
-    state: KeyScheduleBeforeFinished,
-    tag: Tag,
-) : AutoCloseable {
-    private val state = OwnedValue(state)
-    private val tag = OwnedValue(tag)
-    internal fun takeState(): KeyScheduleBeforeFinished = state.take()
-    internal fun takeTag(): Tag = tag.take()
-    override fun close() = closeAll(state, tag)
-}
-private class OwnedValue<T : AutoCloseable>(
-    value: T,
-) : AutoCloseable {
-    private var value: T? = value
-    private var closed = false
-    fun get(): T {
-        check(!closed)
-        return checkNotNull(value) { "value was already consumed" }
-    }
-    fun take(): T {
-        val result = get()
-        value = null
-        return result
-    }
-    fun replace(next: T) {
-        check(!closed)
-        val old = value
-        value = next
-        old?.close()
-    }
-    override fun close() {
-        if (!closed) {
-            closed = true
-            val old = value
-            value = null
-            old?.close()
-        }
-    }
-}
-private inline fun <T : AutoCloseable, R> transfer(value: T, block: (T) -> R): R {
-    var success = false
-    try {
-        val result = block(value)
-        success = true
-        return result
-    } finally {
-        if (!success) value.close()
-    }
-}
-private fun closeAll(vararg values: AutoCloseable) {
-    var failure: Throwable? = null
-    for (value in values) {
-        try {
-            value.close()
-        } catch (error: Throwable) {
-            val previous = failure
-            if (previous == null) failure = error else previous.addSuppressed(error)
-        }
-    }
-    failure?.let { throw it }
-}
-private fun quicSecrets(client: OkmBlock, server: OkmBlock, ks: KeyScheduleSuite, common: CommonState): Secrets =
-    transfer(client.clone()) { c -> transfer(server.clone()) { s -> Secrets.new(c, s, ks.suite, checkNotNull(ks.suite.quic), common.side, common.quic.version) } }
-private fun ascii(value: String): List<UByte> = value.map { it.code.toUByte() }
-
-/**
- * [HKDF-Expand-Label] where the output is an AEAD key.
- *
- * [HKDF-Expand-Label]: <https://www.rfc-editor.org/rfc/rfc8446#section-7.1>
- */
-public fun deriveTrafficKey(expander: HkdfExpander, aeadAlg: Tls13AeadAlgorithm): AeadKey = hkdfExpandLabelAeadKey(expander, aeadAlg.keyLen(), "key".map { it.code.toUByte() }, emptyList())
-
-/**
- * [HKDF-Expand-Label] where the output is an IV.
- *
- * [HKDF-Expand-Label]: <https://www.rfc-editor.org/rfc/rfc8446#section-7.1>
- */
-public fun deriveTrafficIv(expander: HkdfExpander): Iv = Iv.copy(hkdfExpandLabel(expander, "iv".map { it.code.toUByte() }, emptyList(), NONCE_LEN).map { it.toUByte() })
-
-/**
- * [HKDF-Expand-Label] where the output length is a compile-time constant, and therefore
- * it is infallible.
- *
- * [HKDF-Expand-Label]: <https://www.rfc-editor.org/rfc/rfc8446#section-7.1>
- */
-
-internal fun hkdfExpandLabel(expander: HkdfExpander, label: List<UByte>, context: List<UByte>, length: Int): ByteArray {
-    require(length >= 0)
-    return hkdfExpandLabelInner(expander, label, context, length) { e, info -> expand(e, info, length) }
-}
-
-/**
- * [HKDF-Expand-Label] where the output is one block in size.
- */
-internal fun hkdfExpandLabelBlock(expander: HkdfExpander, label: List<UByte>, context: List<UByte>): OkmBlock =
-    hkdfExpandLabelInner(expander, label, context, expander.hashLen(), { e, info ->
-        e.expandBlock(info)
-    })
-
-/**
- * [HKDF-Expand-Label] where the output is an AEAD key.
- */
-internal fun hkdfExpandLabelAeadKey(expander: HkdfExpander, keyLen: Int, label: List<UByte>, context: List<UByte>): AeadKey {
-    require(keyLen in 0..AeadKey.MAX_LEN)
-    return hkdfExpandLabelInner(expander, label, context, keyLen) { e, info ->
-        val bytes = expand(e, info, AeadKey.MAX_LEN)
-        try {
-            val key = AeadKey.from(bytes.asUByteArray())
-            try {
-                key.withLength(keyLen)
-            } finally {
-                key.close()
-            }
-        } finally {
-            bytes.zeroize()
-        }
-    }
-}
-
-/**
- * [HKDF-Expand-Label] where the output is a slice.
- *
- * This can fail because HKDF-Expand is limited in its maximum output length.
- */
-internal fun hkdfExpandLabelSlice(expander: HkdfExpander, label: List<UByte>, context: List<UByte>, output: ByteArray): Result<Unit> =
-    hkdfExpandLabelInner(expander, label, context, output.size, { e, info ->
-        e.expandSlice(info, output)
-    })
-
-internal fun serverEchHrrConfirmationSecret(hkdfProvider: Hkdf, clientHelloInnerRandom: List<UByte>, hsHash: Output): UByteArray {
-// Per ietf-tls-esni-17 section7.2.1:
-    // https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-17#section-7.2.1
-    // hrrAcceptConfirmation = HKDF-Expand-Label(
-    // HKDF-Extract(0, ClientHelloInner1.random),
-    // "hrr ech accept confirmation", transcriptHrrEchConf,8)
-    return hkdfExpandLabel(hkdfProvider.extractFromSecret(null, clientHelloInnerRandom), "hrr ech accept confirmation".map { it.code.toUByte() }, hsHash.asRef(), 8).asUByteArray()
-}
-
-private fun <T> hkdfExpandLabelInner(expander: HkdfExpander, label: List<UByte>, context: List<UByte>, n: Int, f: (HkdfExpander, List<List<UByte>>) -> T): T {
-    require(n >= 0)
-    val labelPrefix = "tls13 ".map { it.code.toUByte() }
-    val outputLen = listOf((n ushr 8).toUByte(), n.toUByte())
-    val labelLen = listOf((labelPrefix.size + label.size).toUByte())
-    val contextLen = listOf(context.size.toUByte())
-    val info = listOf(outputLen, labelLen, labelPrefix, label, contextLen, context)
-    return f(expander, info)
 }

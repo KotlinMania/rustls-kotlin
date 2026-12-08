@@ -36,7 +36,7 @@ public interface KeyLog {
      *   in a TLSv1.3 session.
      *
      * These strings are selected to match the NSS key log format:
-     * <https://nss-crypto.org/reference/security/nss/legacy/key_log_format/index.html>
+     * <https://nss-crypto.org/reference/security/nss/legacy/keyLogFormat/index.html>
      */
     public fun log(label: String, clientRandom: List<UByte>, secret: List<UByte>)
 
@@ -53,11 +53,10 @@ public interface KeyLog {
 /**
  * KeyLog that does exactly nothing.
  */
-public class NoKeyLog : KeyLog {
-    public override fun toString(): String = "NoKeyLog"
-
-    // Upstream NoKeyLog deliberately discards all key material.
-    public override fun log(label: String, clientRandom: List<UByte>, secret: List<UByte>) {}
+public open class NoKeyLog : KeyLog {
+    public override fun log(arg0: String, arg1: List<UByte>, arg2: List<UByte>) {}
 
     public override fun willLog(label: String): Boolean = false
+
+    public companion object
 }

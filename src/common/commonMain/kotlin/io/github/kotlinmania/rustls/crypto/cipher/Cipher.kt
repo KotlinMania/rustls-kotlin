@@ -3,11 +3,10 @@
 
 package io.github.kotlinmania.rustls.crypto.cipher
 
-import io.github.kotlinmania.rustls.Error
+import io.github.kotlinmania.rustlang.core.result.Result
 import io.github.kotlinmania.rustls.enums.ContentType
 import io.github.kotlinmania.rustls.enums.ProtocolVersion
-import io.github.kotlinmania.rustls.enums.fromUByte
-import io.github.kotlinmania.rustls.enums.fromUShort
+import io.github.kotlinmania.rustls.error.Error
 import io.github.kotlinmania.rustls.msgs.codec.putU16
 import io.github.kotlinmania.rustls.msgs.codec.putU64
 import io.github.kotlinmania.rustls.msgs.message.inbound.InboundOpaqueMessage
@@ -15,7 +14,6 @@ import io.github.kotlinmania.rustls.msgs.message.inbound.InboundPlainMessage
 import io.github.kotlinmania.rustls.msgs.message.outbound.OutboundOpaqueMessage
 import io.github.kotlinmania.rustls.msgs.message.outbound.OutboundPlainMessage
 import io.github.kotlinmania.rustls.suites.ConnectionTrafficSecrets
-import io.github.kotlinmania.zeroize.zeroize
 
 /**
  * Factory trait for building `MessageEncrypter` and `MessageDecrypter` for a TLS1.3 cipher suite.
@@ -42,7 +40,7 @@ public interface Tls13AeadAlgorithm {
      * May return [UnsupportedOperationError] if the AEAD algorithm is not a supported
      * variant of `ConnectionTrafficSecrets`.
      */
-    public fun extractKeys(key: AeadKey, iv: Iv): Result<ConnectionTrafficSecrets>
+    public fun extractKeys(key: AeadKey, iv: Iv): Result<ConnectionTrafficSecrets, UnsupportedOperationError>
 
     /**
      * Return `true` if this is backed by a FIPS-approved implementation.
@@ -93,7 +91,7 @@ public interface Tls12AeadAlgorithm {
      * May return [UnsupportedOperationError] if the AEAD algorithm is not a supported
      * variant of `ConnectionTrafficSecrets`.
      */
-    public fun extractKeys(key: AeadKey, iv: List<UByte>, explicit: List<UByte>): Result<ConnectionTrafficSecrets>
+    public fun extractKeys(key: AeadKey, iv: List<UByte>, explicit: List<UByte>): Result<ConnectionTrafficSecrets, UnsupportedOperationError>
 
     /**
      * Return `true` if this is backed by a FIPS-approved implementation.
@@ -104,10 +102,14 @@ public interface Tls12AeadAlgorithm {
 /**
  * An error indicating that the AEAD algorithm does not support the requested operation.
  */
-public class UnsupportedOperationError : Exception("operation not supported") {
-    public override fun equals(other: Any?): Boolean = other is UnsupportedOperationError
-    public override fun hashCode(): Int = 0
-    public override fun toString(): String = "operation not supported"
+public open class UnsupportedOperationError : io.github.kotlinmania.rustlang.core.error.Error {
+    public open fun clone(): UnsupportedOperationError = UnsupportedOperationError()
+
+    public open fun fmt(f: StringBuilder) {
+        f.append("operation not supported")
+    }
+
+    public companion object
 }
 
 public fun fromError(value: UnsupportedOperationError): Error = Error.General(value.toString())
@@ -117,26 +119,17 @@ public fun fromError(value: UnsupportedOperationError): Error = Error.General(va
  *
  * Note: ciphersuites with non-zero `macKeyLength` are  not currently supported.
  */
-public class KeyBlockShape(
-    encKeyLen: Int,
-    fixedIvLen: Int,
-    explicitNonceLen: Int,
-) {
-/**
+public open class KeyBlockShape(
+    /**
      * How long keys are.
      *
      * `encKeyLength` terminology is from the standard ([RFC5246 A.6]).
      *
      * [RFC5246 A.6]: <https://www.rfc-editor.org/rfc/rfc5246#appendix-A.6>
      */
-    public var encKeyLen: Int = encKeyLen
-        set(value) {
-            require(value >= 0)
-            field = value
-        }
-
-/**
-     * How long the fixed part of the 'IV' is.
+    public var encKeyLen: Int,
+    /**
+     * How long the fixed part of the `IV` is.
      *
      * `fixedIvLength` terminology is from the standard ([RFC5246 A.6]).
      *
@@ -145,54 +138,38 @@ public class KeyBlockShape(
      *
      * [RFC5246 A.6]: <https://www.rfc-editor.org/rfc/rfc5246#appendix-A.6>
      */
-    public var fixedIvLen: Int = fixedIvLen
-        set(value) {
-            require(value >= 0)
-            field = value
-        }
-
-/**
+    public var fixedIvLen: Int,
+    /**
      * This is a non-standard extension which extends the
      * key block to provide an initial explicit nonce offset,
      * in a deterministic and safe way.  GCM needs this,
      * chacha20poly1305 works this way by design.
      */
-    public var explicitNonceLen: Int = explicitNonceLen
-        set(value) {
-            require(value >= 0)
-            field = value
-        }
-    init {
-        require(encKeyLen >= 0 && fixedIvLen >= 0 && explicitNonceLen >= 0)
-    }
+    public var explicitNonceLen: Int,
+) {
+    public companion object
 }
 
 /**
  * Objects with this trait can decrypt TLS messages.
  */
-public interface MessageDecrypter : AutoCloseable {
-    /** Release owned key material. Closing must be idempotent and later operations must be rejected. */
-    public override fun close()
-
+public interface MessageDecrypter {
     /**
      * Decrypt the given TLS message `msg`, using the sequence number
      * `seq` which can be used to derive a unique [Nonce].
      */
-    public fun decrypt(msg: InboundOpaqueMessage, seq: ULong): Result<InboundPlainMessage>
+    public fun decrypt(msg: InboundOpaqueMessage, seq: ULong): Result<InboundPlainMessage, Error>
 }
 
 /**
  * Objects with this trait can encrypt TLS messages.
  */
-public interface MessageEncrypter : AutoCloseable {
-    /** Release owned key material. Closing must be idempotent and later operations must be rejected. */
-    public override fun close()
-
+public interface MessageEncrypter {
     /**
      * Encrypt the given TLS message `msg`, using the sequence number
      * `seq` which can be used to derive a unique [Nonce].
      */
-    public fun encrypt(msg: OutboundPlainMessage, seq: ULong): Result<OutboundOpaqueMessage>
+    public fun encrypt(msg: OutboundPlainMessage, seq: ULong): Result<OutboundOpaqueMessage, Error>
 
     /**
      * Return the length of the ciphertext that results from encrypting plaintext of
@@ -201,74 +178,89 @@ public interface MessageEncrypter : AutoCloseable {
     public fun encryptedPayloadLen(payloadLen: Int): Int
 }
 
-internal fun invalidMessageEncrypter(): MessageEncrypter = InvalidMessageEncrypter()
-internal fun invalidMessageDecrypter(): MessageDecrypter = InvalidMessageDecrypter()
+public fun MessageEncrypter.Companion.invalid(): MessageEncrypter = InvalidMessageEncrypter()
+
+public fun MessageDecrypter.Companion.invalid(): MessageDecrypter = InvalidMessageDecrypter()
 
 /**
  * A write or read IV.
  */
-public class Iv private constructor(
-    private val bytes: ByteArray,
-) {
-    public fun asRef(): List<UByte> = bytes.asUByteArray().asList()
-    public companion object {
-        /** Create a new Iv from a byte array, of precisely NONCE_LEN bytes. */
-        public fun new(value: UByteArray): Iv {
-            require(value.size == NONCE_LEN)
-            return Iv(value.toByteArray())
+public open class Iv(
+    public var value: UByteArray,
+) : AsRef<List<UByte>> {
+    public var field0: UByteArray
+        get() = value
+        set(v) {
+            value = v
         }
 
-        /** Create a new Iv from a byte slice, of precisely NONCE_LEN bytes. */
+    public open fun asRef(): List<UByte> = this.value.asRef()
+
+    public companion object {
+        /**
+         * Create a new `Iv` from a byte array, of precisely `NONCE_LEN` bytes.
+         */
+        public fun new(value: UByteArray): Iv = Iv(value)
+
+        /**
+         * Create a new `Iv` from a byte slice, of precisely `NONCE_LEN` bytes.
+         */
         public fun copy(value: List<UByte>): Iv {
-            require(value.size == NONCE_LEN)
-            return Iv(value.map { it.toByte() }.toByteArray())
+            check(value.size == NONCE_LEN)
+            val iv = Iv.new(Default.default())
+            run { val dstTmp0 = iv.value; val srcTmp0 = value; for (idxTmp0 in srcTmp0.indices) dstTmp0[idxTmp0] = srcTmp0[idxTmp0] }
+            return iv
         }
-        public fun from(bytes: UByteArray): Iv = new(bytes)
-        public fun default(): Iv = Iv(ByteArray(NONCE_LEN))
+
+        public fun from(bytes: UByteArray): Iv = Iv(bytes)
     }
 }
 
 /**
  * A nonce.  This is unique for all messages on a connection.
  */
-public class Nonce(
-    value: UByteArray,
+public open class Nonce(
+    public var value: UByteArray,
 ) {
-    public var value: UByteArray = value.copyOf()
-        set(value) {
-            require(value.size == NONCE_LEN)
-            field = value.copyOf()
+    public var field0: UByteArray
+        get() = value
+        set(v) {
+            value = v
         }
-    init {
-        require(value.size == NONCE_LEN)
-    }
+
     public companion object {
         /**
-         * Combine an Iv and sequence number to produce a unique nonce.
-         * This is iv XOR seq where seq is encoded as a 96-bit big-endian integer.
+         * Combine an `Iv` and sequence number to produce a unique nonce.
+         *
+         * This is `iv ^ seq` where `seq` is encoded as a 96-bit big-endian integer.
          */
         public fun new(iv: Iv, seq: ULong): Nonce {
-            val seqBytes = MutableList<UByte>(NONCE_LEN) { 0u }
-            putU64(seq, seqBytes.subList(4, NONCE_LEN))
-            return newFromSeq(iv, seqBytes)
+            val seqBytes = UByteArray(NONCE_LEN) { 0u.toUByte() }
+            run { val subSlice1 = seqBytes.sliceArray(4 until seqBytes.size); val subCall0 = putU64(seq, subSlice1); subSlice1.copyInto(seqBytes, destinationOffset = 4); subCall0 }
+            return Nonce.newFromSeq(iv, seqBytes)
         }
 
         /**
-         * Creates a unique nonce based on the iv, packet number pn and multipath pathId.
-         * XOR the IV with the 96-bit big-endian concatenation of pathId and pn.
+         * Creates a unique nonce based on the `iv`, the packet number `pn` and multipath `pathId`.
+         *
+         * The nonce is computed as the XOR between the `iv` and the 96-bit big-ending integer formed
+         * by concatenating `pathId` and `pn`.
          */
         public fun forPath(pathId: UInt, iv: Iv, pn: ULong): Nonce {
-            val seqBytes = MutableList<UByte>(NONCE_LEN) { 0u }
-            for (index in 0 until 4) seqBytes[index] = (pathId shr ((3 - index) * 8)).toUByte()
-            putU64(pn, seqBytes.subList(4, NONCE_LEN))
-            return newFromSeq(iv, seqBytes)
+            val seqBytes = UByteArray(NONCE_LEN) { 0u.toUByte() }
+            (run { val rawBits = pathId; ubyteArrayOf((rawBits shr 24).toUByte(), (rawBits shr 16).toUByte(), (rawBits shr 8).toUByte(), rawBits.toUByte()) }).copyInto(seqBytes, destinationOffset = 0)
+            run { val subSlice1 = seqBytes.sliceArray(4 until seqBytes.size); val subCall0 = putU64(pn, subSlice1); subSlice1.copyInto(seqBytes, destinationOffset = 4); subCall0 }
+            return Nonce.newFromSeq(iv, seqBytes)
         }
 
-        /** Creates a unique nonce based on the IV and sequence number. */
-        private fun newFromSeq(iv: Iv, seq: MutableList<UByte>): Nonce {
-            val bytes = iv.asRef()
-            for (index in seq.indices) seq[index] = (seq[index].toInt() xor bytes[index].toInt()).toUByte()
-            return Nonce(seq.toUByteArray())
+        /**
+         * Creates a unique nonce based on the `iv` and sequence number `seq`.
+         */
+        public fun newFromSeq(iv: Iv, seq: UByteArray): Nonce {
+            (seq.zip(iv.value)).forEach({ (s, iv1) ->
+                s = s xor iv1
+            })
+            return Nonce(seq)
         }
     }
 }
@@ -277,7 +269,7 @@ public class Nonce(
  * Size of TLS nonces (incorrectly termed "IV" in standard) for all supported ciphersuites
  * (AES-GCM, Chacha20Poly1305)
  */
-public const val NONCE_LEN: Int = 12
+public val NONCE_LEN: Int = 12
 
 /**
  * Returns a TLS1.3 `additionalData` encoding.
@@ -285,10 +277,8 @@ public const val NONCE_LEN: Int = 12
  * See RFC8446 s5.2 for the `additionalData` definition.
  */
 public fun makeTls13Aad(payloadLen: Int): UByteArray {
-    require(payloadLen >= 0)
-    val version = fromUShort(ProtocolVersion.Tlsv12).toInt()
-    // This is legacy_record_version: TLS1.2 even for TLS1.3.
-    return ubyteArrayOf(fromUByte(ContentType.ApplicationData), (version shr 8).toUByte(), version.toUByte(), (payloadLen shr 8).toUByte(), payloadLen.toUByte())
+    val version = ProtocolVersion.Tlsv12.toArray()
+    return ubyteArrayOf(ContentType.ApplicationData.into(), version[0], version[1], (payloadLen shr 8).toUByte(), (payloadLen and 0xff).toUByte())
 }
 
 /**
@@ -297,94 +287,74 @@ public fun makeTls13Aad(payloadLen: Int): UByteArray {
  * See RFC5246 s6.2.3.3 for the `additionalData` definition.
  */
 public fun makeTls12Aad(seq: ULong, typ: ContentType, vers: ProtocolVersion, len: Int): UByteArray {
-    require(len >= 0)
-    val out = MutableList<UByte>(TLS12_AAD_SIZE) { 0u }
-    putU64(seq, out)
-    out[8] = fromUByte(typ)
-    putU16(fromUShort(vers), out.subList(9, out.size))
+    val out = MutableList(TLS12_AAD_SIZE) { 0 }
+    putU64(seq, out.subList(0, out.size))
+    out[8] = typ.into()
+    putU16(vers.into(), out.subList(9, out.size))
     putU16(len.toUShort(), out.subList(11, out.size))
-    return out.toUByteArray()
+    return out
 }
 
-internal const val TLS12_AAD_SIZE: Int = 8 + 1 + 2 + 2
+public val TLS12_AAD_SIZE: Int = 8 + 1 + 2 + 2
 
 /**
  * A key for an AEAD algorithm.
  *
  * This is a value type for a byte string up to `AeadKey.MAX_LEN` bytes in length.
  */
-public class AeadKey private constructor(
-    private val buf: ByteArray,
-    private val used: Int,
-) : AutoCloseable {
-    private var closed = false
-    internal fun withLength(len: Int): AeadKey {
-        check(!closed) { "AEAD key has been closed" }
-        require(len >= 0 && len <= used)
-        val key = AeadKey(buf.copyOf(), len)
-        close()
-        return key
+public open class AeadKey(
+    public var buf: UByteArray,
+    public var used: Int,
+) : AsRef<List<UByte>>, AutoCloseable {
+    override fun close() {
+        this.drop()
     }
 
-    /** Borrow the used key bytes; closing wipes all backing storage, including unused suffixes. */
-    public fun asRef(): List<UByte> {
-        check(!closed) { "AEAD key has been closed" }
-        return buf.asUByteArray().asList().subList(0, used)
+    public open fun withLength(len: Int): AeadKey {
+        check(len <= this.used)
+        return AeadKey(buf = this.buf, used = len)
     }
-    public override fun close() {
-        if (!closed) {
-            buf.zeroize()
-            closed = true
-        }
+
+    public open fun drop() {
+        this.buf.zeroize()
     }
+
+    public open fun asRef(): List<UByte> = ((this.buf).sliceArray(0 until this.used))
+
     public companion object {
-        internal fun new(buf: List<UByte>): AeadKey {
-            require(buf.size <= MAX_LEN)
-            val bytes = ByteArray(MAX_LEN)
-            for (index in buf.indices) bytes[index] = buf[index].toByte()
-            return AeadKey(bytes, buf.size)
+        public fun new(buf: List<UByte>): AeadKey {
+            check(buf.size <= AeadKey.MAX_LEN)
+            val key = AeadKey.from(UByteArray((AeadKey.MAX_LEN).toInt()) { 0u.toUByte() })
+            run { val dstTmp1 = key.buf; val srcTmp1 = buf; for (idxTmp1 in srcTmp1.indices) dstTmp1[idxTmp1] = srcTmp1[idxTmp1] }
+            key.used = buf.size
+            return key
         }
 
-        /** Largest possible AEAD key in the ciphersuites we support. */
-        internal const val MAX_LEN: Int = 32
-        public fun from(bytes: UByteArray): AeadKey {
-            require(bytes.size == MAX_LEN)
-            return AeadKey(bytes.toByteArray(), MAX_LEN)
-        }
+        /**
+         * Largest possible AEAD key in the ciphersuites we support.
+         */
+        public val MAX_LEN: Int = 32
+
+        public fun from(bytes: UByteArray): AeadKey = AeadKey(buf = bytes, used = AeadKey.MAX_LEN)
     }
 }
 
 /**
  * A `MessageEncrypter` which doesn't work.
  */
-private class InvalidMessageEncrypter : MessageEncrypter {
-    private var closed = false
-    override fun close() {
-        closed = true
-    }
+public open class InvalidMessageEncrypter : MessageEncrypter {
+    public override fun encrypt(m: OutboundPlainMessage, seq: ULong): Result<OutboundOpaqueMessage, Error> = Result.Err<OutboundOpaqueMessage, Error>(Error.EncryptError)
 
-    public override fun encrypt(msg: OutboundPlainMessage, seq: ULong): Result<OutboundOpaqueMessage> {
-        check(!closed) { "cipher has been closed" }
-        return Result.failure(Error.EncryptError)
-    }
+    public override fun encryptedPayloadLen(payloadLen: Int): Int = payloadLen
 
-    public override fun encryptedPayloadLen(payloadLen: Int): Int {
-        check(!closed) { "cipher has been closed" }
-        return payloadLen
-    }
+    public companion object
 }
 
 /**
  * A `MessageDecrypter` which doesn't work.
  */
-private class InvalidMessageDecrypter : MessageDecrypter {
-    private var closed = false
-    override fun close() {
-        closed = true
-    }
+public open class InvalidMessageDecrypter : MessageDecrypter {
+    public override fun decrypt(m: InboundOpaqueMessage, seq: ULong): Result<InboundPlainMessage, Error> = Result.Err<InboundPlainMessage, Error>(Error.DecryptError)
 
-    public override fun decrypt(msg: InboundOpaqueMessage, seq: ULong): Result<InboundPlainMessage> {
-        check(!closed) { "cipher has been closed" }
-        return Result.failure(Error.DecryptError)
-    }
+    public companion object
 }

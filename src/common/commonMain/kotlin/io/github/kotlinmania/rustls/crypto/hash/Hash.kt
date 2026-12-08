@@ -28,7 +28,7 @@ public interface Hash {
     public fun outputLen(): Int
 
     /**
-     * Which hash function this is, eg, `HashAlgorithm.Sha256`.
+     * Which hash function this is, eg, `HashAlgorithm.SHA256`.
      */
     public fun algorithm(): HashAlgorithm
 
@@ -41,28 +41,27 @@ public interface Hash {
 /**
  * A hash output, stored as a value.
  */
-public class Output private constructor(
-    private val buf: UByteArray,
-    private val used: Int,
-) {
-    public fun asRef(): List<UByte> = this.buf.asList().subList(0, this.used)
+public open class Output(
+    public var buf: UByteArray,
+    public var used: Int,
+) : AsRef<List<UByte>> {
+    public open fun asRef(): List<UByte> = ((this.buf).sliceArray(0 until this.used))
 
     public companion object {
         /**
          * Build a `hash.Output` from a slice of no more than `Output.MAX_LEN` bytes.
          */
         public fun new(bytes: List<UByte>): Output {
-            require(bytes.size <= Output.MAX_LEN) { "hash output exceeds maximum supported length" }
-            val output = Output(UByteArray(Output.MAX_LEN), bytes.size)
-            bytes.toUByteArray().copyInto(output.buf)
+            val output = Output(buf = UByteArray((Output.MAX_LEN).toInt()) { 0u.toUByte() }, used = bytes.size)
+            check(bytes.size <= Output.MAX_LEN)
+            run { val dstTmp0 = output.buf; val srcTmp0 = bytes; for (idxTmp0 in srcTmp0.indices) dstTmp0[idxTmp0] = srcTmp0[idxTmp0] }
             return output
         }
 
         /**
          * Maximum supported hash output size: supports up to SHA512.
          */
-
-        public const val MAX_LEN: Int = 64
+        public val MAX_LEN: Int = 64
     }
 }
 

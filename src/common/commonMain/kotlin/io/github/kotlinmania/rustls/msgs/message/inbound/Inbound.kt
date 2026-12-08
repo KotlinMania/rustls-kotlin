@@ -1,13 +1,14 @@
 // port-lint: source msgs/message/inbound.rs
 package io.github.kotlinmania.rustls.msgs.message.inbound
 
-import io.github.kotlinmania.rustls.Error
-import io.github.kotlinmania.rustls.PeerMisbehaved
+import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.slice.splitAtMut
+import io.github.kotlinmania.rustlang.core.str.len
 import io.github.kotlinmania.rustls.enums.ContentType
 import io.github.kotlinmania.rustls.enums.ProtocolVersion
-import io.github.kotlinmania.rustls.msgs.codec.ByteRange
-import io.github.kotlinmania.rustls.msgs.codec.ByteSlice
-import io.github.kotlinmania.rustls.msgs.codec.MutableByteSlice
+import io.github.kotlinmania.rustls.error.Error
+import io.github.kotlinmania.rustls.error.PeerMisbehaved
 import io.github.kotlinmania.rustls.msgs.fragmenter.MAX_FRAGMENT_LEN
 
 /**
@@ -16,7 +17,7 @@ import io.github.kotlinmania.rustls.msgs.fragmenter.MAX_FRAGMENT_LEN
  * This inbound type borrows its encrypted payload from a buffer elsewhere.
  * It is used for joining and is consumed by decryption.
  */
-public class InboundOpaqueMessage(
+public open class InboundOpaqueMessage(
     public var typ: ContentType,
     public var version: ProtocolVersion,
     public var payload: BorrowedPayload,
@@ -27,7 +28,7 @@ public class InboundOpaqueMessage(
      * This should only be used for messages that are known to be in plaintext. Otherwise, the
      * `InboundOpaqueMessage` should be decrypted into a `PlainMessage` using a `MessageDecrypter`.
      */
-    public fun intoPlainMessage(): InboundPlainMessage = InboundPlainMessage(typ = this.typ, version = this.version, payload = this.payload.intoInner())
+    public open fun intoPlainMessage(): InboundPlainMessage = InboundPlainMessage(typ = this.typ, version = this.version, payload = this.payload.intoInner())
 
     /**
      * Force conversion into a plaintext message.
@@ -38,7 +39,7 @@ public class InboundOpaqueMessage(
      * This should only be used for messages that are known to be in plaintext. Otherwise, the
      * `InboundOpaqueMessage` should be decrypted into a `PlainMessage` using a `MessageDecrypter`.
      */
-    public fun intoPlainMessageRange(range: ByteRange): InboundPlainMessage = InboundPlainMessage(typ = this.typ, version = this.version, payload = this.payload.intoInner().slice(range))
+    public open fun intoPlainMessageRange(range: IntRange): InboundPlainMessage = InboundPlainMessage(typ = this.typ, version = this.version, payload = this.payload.intoInner()[range])
 
     /**
      * For TLS1.3 (only), checks the length msg.payload is valid and removes the padding.
@@ -46,20 +47,20 @@ public class InboundOpaqueMessage(
      * Returns an error if the message (pre-unpadding) is too long, or the padding is invalid,
      * or the message (post-unpadding) is too long.
      */
-    public fun intoTls13UnpaddedMessage(): Result<InboundPlainMessage> {
+    public open fun intoTls13UnpaddedMessage(): Result<InboundPlainMessage, Error> {
         val payload = this.payload
-        if (payload.size > MAX_FRAGMENT_LEN + 1) {
-            return Result.failure(Error.PeerSentOversizedRecord)
+        if (payload.len() > MAX_FRAGMENT_LEN + 1) {
+            return Result.Err<InboundPlainMessage, Error>(Error.PeerSentOversizedRecord)
         }
         this.typ = unpadTls13Payload(payload)
-        if (this.typ == ContentType.Unknown(0u)) {
-            return Result.failure(Error.PeerMisbehaved(PeerMisbehaved.IllegalTlsInnerPlaintext))
+        if (this.typ == ContentType.Unknown(0)) {
+            return Result.Err<InboundPlainMessage, Error>(PeerMisbehaved.IllegalTlsInnerPlaintext.into())
         }
-        if (payload.size > MAX_FRAGMENT_LEN) {
-            return Result.failure(Error.PeerSentOversizedRecord)
+        if (payload.len() > MAX_FRAGMENT_LEN) {
+            return Result.Err<InboundPlainMessage, Error>(Error.PeerSentOversizedRecord)
         }
         this.version = ProtocolVersion.Tlsv13
-        return Result.success(this.intoPlainMessage())
+        return Result.Ok<InboundPlainMessage, Error>(this.intoPlainMessage())
     }
 
     public companion object {
@@ -68,32 +69,43 @@ public class InboundOpaqueMessage(
          *
          * `payload` is borrowed.
          */
-        public fun new(typ: ContentType, version: ProtocolVersion, payload: MutableByteSlice): InboundOpaqueMessage = InboundOpaqueMessage(typ = typ, version = version, payload = BorrowedPayload(payload))
+        public fun new(typ: ContentType, version: ProtocolVersion, payload: MutableList<UByte>): InboundOpaqueMessage = InboundOpaqueMessage(typ = typ, version = version, payload = BorrowedPayload(payload))
     }
 }
 
-public class BorrowedPayload internal constructor(
-    private var value: MutableByteSlice,
-) : AbstractList<UByte>() {
-    public override val size: Int get() = value.size
-    public override fun get(index: Int): UByte = value[index]
-    public operator fun set(index: Int, byte: UByte) {
-        value[index] = byte
+public open class BorrowedPayload(
+    public var value: MutableList<UByte>,
+) {
+    public var field0: MutableList<UByte>
+        get() = value
+        set(v) {
+            value = v
+        }
+
+    public open fun deref(): List<UByte> = this.value
+
+    public open fun derefMut(): List<UByte> = this.value
+
+    public open fun truncate(len: Int) {
+        if (len >= this.len()) {
+            return
+        }
+        this.value = take(this.value).splitAtMut(len).first
     }
-    public fun deref(): ByteSlice = value
-    public fun derefMut(): MutableByteSlice = value
-    public fun truncate(len: Int) {
-        require(len >= 0)
-        if (len >= size) return
-        value = value.slice(0, len)
-    }
-    internal fun intoInner(): MutableByteSlice = value
-    internal fun pop(): UByte? {
-        if (isEmpty()) return null
-        val last = this[size - 1]
-        truncate(size - 1)
+
+    public open fun intoInner(): MutableList<UByte> = this.value
+
+    public open fun pop(): UByte? {
+        if (this.isEmpty()) {
+            return null
+        }
+        val len = this.len()
+        val last = this[len - 1]
+        this.truncate(len - 1)
         return last
     }
+
+    public companion object
 }
 
 /**
@@ -102,10 +114,10 @@ public class BorrowedPayload internal constructor(
  * This inbound type borrows its decrypted payload from the original buffer.
  * It results from decryption.
  */
-public class InboundPlainMessage(
+public open class InboundPlainMessage(
     public var typ: ContentType,
     public var version: ProtocolVersion,
-    public var payload: ByteSlice,
+    public var payload: List<UByte>,
 ) {
     /**
      * Returns true if the payload is a CCS message.
@@ -114,8 +126,9 @@ public class InboundPlainMessage(
      * Note: this is prior to the record layer, so is unencrypted. See
      * third paragraph of section 5 in RFC8446.
      */
-    internal fun isValidCcs(): Boolean = this.typ == ContentType.ChangeCipherSpec && this.payload.size == 1 && this.payload[0] == 1u.toUByte()
-    public override fun toString(): String = "InboundPlainMessage { typ: $typ, version: $version, payload: $payload }"
+    public open fun isValidCcs(): Boolean = this.typ == ContentType.ChangeCipherSpec && this.payload == listOf(0x01)
+
+    public companion object
 }
 
 /**
@@ -127,9 +140,18 @@ public class InboundPlainMessage(
  *
  * ContentType(0) is returned if the message payload is empty or all zeroes.
  */
-private fun unpadTls13Payload(p: BorrowedPayload): ContentType {
+public fun unpadTls13Payload(p: BorrowedPayload): ContentType {
     while (true) {
-        val contentType = p.pop() ?: return ContentType.Unknown(0u)
-        if (contentType != 0u.toUByte()) return ContentType.from(contentType)
+        run {
+            val matchVal = p.pop()
+            when {
+                matchVal != null && matchVal == 0u.toUByte() -> {}
+                matchVal != null -> {
+                    val contentType = matchVal
+                    return ContentType.from(contentType)
+                }
+                else -> { return ContentType.Unknown(0) }
+            }
+        }
     }
 }

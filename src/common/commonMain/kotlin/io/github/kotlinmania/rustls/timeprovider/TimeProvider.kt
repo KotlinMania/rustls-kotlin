@@ -1,8 +1,6 @@
 // port-lint: source time_provider.rs
 package io.github.kotlinmania.rustls.timeprovider
 
-import io.github.kotlinmania.rustlspkitypes.UnixTime
-
 // The library's source of time.
 
 /**
@@ -17,7 +15,7 @@ public interface TimeProvider {
      *
      * This is not required to be monotonic.
      *
-     * Return `null` if unable to retrieve the time.
+     * Return `None` if unable to retrieve the time.
      */
     public fun currentTime(): UnixTime?
 }
@@ -25,10 +23,8 @@ public interface TimeProvider {
 /**
  * Default `TimeProvider` implementation that uses `std`
  */
-public class DefaultTimeProvider : TimeProvider {
-    public override fun toString(): String = "DefaultTimeProvider"
+public open class DefaultTimeProvider : TimeProvider {
+    public override fun currentTime(): UnixTime? = UnixTime.now()
 
-    public override fun currentTime(): UnixTime? {
-        return UnixTime.now()
-    }
+    public companion object
 }

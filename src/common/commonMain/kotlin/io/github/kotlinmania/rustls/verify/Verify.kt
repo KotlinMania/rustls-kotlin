@@ -1,19 +1,14 @@
 // port-lint: source verify.rs
 package io.github.kotlinmania.rustls.verify
 
-import io.github.kotlinmania.rustls.CertificateError
-import io.github.kotlinmania.rustls.Error
-import io.github.kotlinmania.rustls.InvalidMessage
+import io.github.kotlinmania.rustlang.core.result.Result
 import io.github.kotlinmania.rustls.enums.SignatureScheme
-import io.github.kotlinmania.rustls.msgs.base.MaybeEmpty
+import io.github.kotlinmania.rustls.error.Error
+import io.github.kotlinmania.rustls.error.InvalidMessage
 import io.github.kotlinmania.rustls.msgs.base.PayloadU16
 import io.github.kotlinmania.rustls.msgs.codec.Codec
-import io.github.kotlinmania.rustls.msgs.codec.CodecReader
 import io.github.kotlinmania.rustls.msgs.codec.Reader
 import io.github.kotlinmania.rustls.msgs.handshake.DistinguishedName
-import io.github.kotlinmania.rustlspkitypes.CertificateDer
-import io.github.kotlinmania.rustlspkitypes.ServerName
-import io.github.kotlinmania.rustlspkitypes.UnixTime
 
 // Marker types.  These are used to bind the fact some verification
 // (certificate chain or handshake signature) has taken place into
@@ -24,44 +19,78 @@ import io.github.kotlinmania.rustlspkitypes.UnixTime
 // These types are public, but cannot be directly constructed.  This
 // means their origins can be precisely determined by looking
 // for their `assertion` constructors.
+
 /**
  * Zero-sized marker type representing verification of a signature.
  */
-public class HandshakeSignatureValid private constructor() {
-    public override fun toString(): String = "HandshakeSignatureValid(())"
+public open class HandshakeSignatureValid(
+    public var value: Unit,
+) {
+    public var field0: Unit
+        get() = value
+        set(v) {
+            value = v
+        }
+
     public companion object {
-        /** Make a HandshakeSignatureValid. */
-        public fun assertion(): HandshakeSignatureValid = HandshakeSignatureValid()
+        /**
+         * Make a `HandshakeSignatureValid`
+         */
+        public fun assertion(): HandshakeSignatureValid = HandshakeSignatureValid(Unit)
     }
 }
 
-internal class FinishedMessageVerified private constructor() {
-    public override fun toString(): String = "FinishedMessageVerified(())"
-    internal companion object {
-        /** Make a FinishedMessageVerified. */
-        internal fun assertion(): FinishedMessageVerified = FinishedMessageVerified()
+public open class FinishedMessageVerified(
+    public var value: Unit,
+) {
+    public var field0: Unit
+        get() = value
+        set(v) {
+            value = v
+        }
+
+    public companion object {
+        public fun assertion(): FinishedMessageVerified = FinishedMessageVerified(Unit)
     }
 }
 
 /**
  * Zero-sized marker type representing verification of a server cert chain.
  */
-public class ServerCertVerified private constructor() {
-    public override fun toString(): String = "ServerCertVerified(())"
+public open class ServerCertVerified(
+    public var value: Unit,
+) {
+    public var field0: Unit
+        get() = value
+        set(v) {
+            value = v
+        }
+
     public companion object {
-        /** Make a ServerCertVerified. */
-        public fun assertion(): ServerCertVerified = ServerCertVerified()
+        /**
+         * Make a `ServerCertVerified`
+         */
+        public fun assertion(): ServerCertVerified = ServerCertVerified(Unit)
     }
 }
 
 /**
  * Zero-sized marker type representing verification of a client cert chain.
  */
-public class ClientCertVerified private constructor() {
-    public override fun toString(): String = "ClientCertVerified(())"
+public open class ClientCertVerified(
+    public var value: Unit,
+) {
+    public var field0: Unit
+        get() = value
+        set(v) {
+            value = v
+        }
+
     public companion object {
-        /** Make a ClientCertVerified. */
-        public fun assertion(): ClientCertVerified = ClientCertVerified()
+        /**
+         * Make a `ClientCertVerified`
+         */
+        public fun assertion(): ClientCertVerified = ClientCertVerified(Unit)
     }
 }
 
@@ -84,7 +113,7 @@ public interface ServerCertVerifier {
      *
      * [Certificate]: https://datatracker.ietf.org/doc/html/rfc8446#section-4.4.2
      */
-    public fun verifyServerCert(endEntity: CertificateDer, intermediates: List<CertificateDer>, serverName: ServerName, ocspResponse: List<UByte>, now: UnixTime): Result<ServerCertVerified>
+    public fun verifyServerCert(endEntity: CertificateDer, intermediates: List<CertificateDer>, serverName: ServerName, ocspResponse: List<UByte>, now: UnixTime): Result<ServerCertVerified, Error>
 
     /**
      * Verify a signature allegedly by the given server certificate.
@@ -95,7 +124,7 @@ public interface ServerCertVerifier {
      *
      * `cert` has already been validated by [ServerCertVerifier.verifyServerCert].
      *
-     * If and only if the signature is valid, return a verified-signature marker.
+     * If and only if the signature is valid, return `Ok(HandshakeSignatureValid)`.
      * Otherwise, return an error -- rustls will send an alert and abort the
      * connection.
      *
@@ -103,7 +132,7 @@ public interface ServerCertVerifier {
      * SignatureSchemes such as `SignatureScheme.ECDSA_NISTP256_SHA256` are not
      * in fact bound to the specific curve implied in their name.
      */
-    public fun verifyTls12Signature(message: List<UByte>, cert: CertificateDer, dss: DigitallySignedStruct): Result<HandshakeSignatureValid>
+    public fun verifyTls12Signature(message: List<UByte>, cert: CertificateDer, dss: DigitallySignedStruct): Result<HandshakeSignatureValid, Error>
 
     /**
      * Verify a signature allegedly by the given server certificate.
@@ -117,11 +146,11 @@ public interface ServerCertVerifier {
      *
      * `cert` has already been validated by [ServerCertVerifier.verifyServerCert].
      *
-     * If and only if the signature is valid, return a verified-signature marker.
+     * If and only if the signature is valid, return `Ok(HandshakeSignatureValid)`.
      * Otherwise, return an error -- rustls will send an alert and abort the
      * connection.
      */
-    public fun verifyTls13Signature(message: List<UByte>, cert: CertificateDer, dss: DigitallySignedStruct): Result<HandshakeSignatureValid>
+    public fun verifyTls13Signature(message: List<UByte>, cert: CertificateDer, dss: DigitallySignedStruct): Result<HandshakeSignatureValid, Error>
 
     /**
      * Return the list of SignatureSchemes that this verifier will handle,
@@ -213,7 +242,7 @@ public interface ClientCertVerifier {
      *
      * [InvalidCertificate]: Error#variant.InvalidCertificate
      */
-    public fun verifyClientCert(endEntity: CertificateDer, intermediates: List<CertificateDer>, now: UnixTime): Result<ClientCertVerified>
+    public fun verifyClientCert(endEntity: CertificateDer, intermediates: List<CertificateDer>, now: UnixTime): Result<ClientCertVerified, Error>
 
     /**
      * Verify a signature allegedly by the given client certificate.
@@ -224,7 +253,7 @@ public interface ClientCertVerifier {
      *
      * `cert` has already been validated by [ClientCertVerifier.verifyClientCert].
      *
-     * If and only if the signature is valid, return a verified-signature marker.
+     * If and only if the signature is valid, return `Ok(HandshakeSignatureValid)`.
      * Otherwise, return an error -- rustls will send an alert and abort the
      * connection.
      *
@@ -232,7 +261,7 @@ public interface ClientCertVerifier {
      * SignatureSchemes such as `SignatureScheme.ECDSA_NISTP256_SHA256` are not
      * in fact bound to the specific curve implied in their name.
      */
-    public fun verifyTls12Signature(message: List<UByte>, cert: CertificateDer, dss: DigitallySignedStruct): Result<HandshakeSignatureValid>
+    public fun verifyTls12Signature(message: List<UByte>, cert: CertificateDer, dss: DigitallySignedStruct): Result<HandshakeSignatureValid, Error>
 
     /**
      * Verify a signature allegedly by the given client certificate.
@@ -245,7 +274,7 @@ public interface ClientCertVerifier {
      * must only validate signatures using public keys on the right curve --
      * rustls does not enforce this requirement for you.
      */
-    public fun verifyTls13Signature(message: List<UByte>, cert: CertificateDer, dss: DigitallySignedStruct): Result<HandshakeSignatureValid>
+    public fun verifyTls13Signature(message: List<UByte>, cert: CertificateDer, dss: DigitallySignedStruct): Result<HandshakeSignatureValid, Error>
 
     /**
      * Return the list of SignatureSchemes that this verifier will handle,
@@ -270,52 +299,61 @@ public interface ClientCertVerifier {
  * `ClientCertVerifier` will not offer client authentication at all, vs offering but not
  * requiring it.
  */
-public class NoClientAuth : ClientCertVerifier {
-    public override fun toString(): String = "NoClientAuth"
+public open class NoClientAuth : ClientCertVerifier {
     public override fun offerClientAuth(): Boolean = false
 
     public override fun rootHintSubjects(): List<DistinguishedName> {
-        error("NoClientAuth never requests a certificate; verification is unreachable")
+        error("unsupported")
     }
 
-    public override fun verifyClientCert(endEntity: CertificateDer, intermediates: List<CertificateDer>, now: UnixTime): Result<ClientCertVerified> {
-        error("NoClientAuth never requests a certificate; verification is unreachable")
+    public override fun verifyClientCert(endEntity: CertificateDer, intermediates: List<CertificateDer>, now: UnixTime): Result<ClientCertVerified, Error> {
+        error("unsupported")
     }
 
-    public override fun verifyTls12Signature(message: List<UByte>, cert: CertificateDer, dss: DigitallySignedStruct): Result<HandshakeSignatureValid> {
-        error("NoClientAuth never requests a certificate; verification is unreachable")
+    public override fun verifyTls12Signature(message: List<UByte>, cert: CertificateDer, dss: DigitallySignedStruct): Result<HandshakeSignatureValid, Error> {
+        error("unsupported")
     }
 
-    public override fun verifyTls13Signature(message: List<UByte>, cert: CertificateDer, dss: DigitallySignedStruct): Result<HandshakeSignatureValid> {
-        error("NoClientAuth never requests a certificate; verification is unreachable")
+    public override fun verifyTls13Signature(message: List<UByte>, cert: CertificateDer, dss: DigitallySignedStruct): Result<HandshakeSignatureValid, Error> {
+        error("unsupported")
     }
 
     public override fun supportedVerifySchemes(): List<SignatureScheme> {
-        error("NoClientAuth never requests a certificate; verification is unreachable")
+        error("unsupported")
     }
+
+    public companion object
 }
 
 /**
  * This type combines a [SignatureScheme] and a signature payload produced with that scheme.
  */
-public class DigitallySignedStruct private constructor(
+public open class DigitallySignedStruct(
+    /**
+     * The [SignatureScheme] used to produce the signature.
+     */
     public var scheme: SignatureScheme,
-    private val sig: PayloadU16<MaybeEmpty>,
-) : Codec {
-    /** Get the signature. */
-    public fun signature(): List<UByte> = sig.value
-    public fun clone(): DigitallySignedStruct = DigitallySignedStruct(scheme, sig.clone())
+    public var sig: PayloadU16,
+) : Codec<DigitallySignedStruct> {
+    public open fun clone(): DigitallySignedStruct = DigitallySignedStruct(scheme, sig)
+
+    /**
+     * Get the signature.
+     */
+    public open fun signature(): List<UByte> = this.sig.field0
+
     public override fun encode(bytes: MutableList<UByte>) {
-        scheme.encode(bytes)
-        sig.encode(bytes)
+        this.scheme.encode(bytes)
+        this.sig.encode(bytes)
     }
-    public override fun toString(): String = "DigitallySignedStruct { scheme: $scheme, sig: $sig }"
-    public companion object : CodecReader<DigitallySignedStruct> {
-        internal fun new(scheme: SignatureScheme, sig: List<UByte>): DigitallySignedStruct = DigitallySignedStruct(scheme, PayloadU16.new(sig))
-        public override fun read(r: Reader): Result<DigitallySignedStruct> {
-            val scheme = SignatureScheme.read(r).getOrElse { return Result.failure(it) }
-            val sig = PayloadU16.read(r).getOrElse { return Result.failure(it) }
-            return Result.success(DigitallySignedStruct(scheme, sig))
+
+    public companion object {
+        public fun new(scheme: SignatureScheme, sig: List<UByte>): DigitallySignedStruct = DigitallySignedStruct(scheme = scheme, sig = PayloadU16.new(sig))
+
+        public fun read(r: Reader): Result<DigitallySignedStruct, InvalidMessage> {
+            val scheme = when (val tryResult = SignatureScheme.read(r)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<DigitallySignedStruct, InvalidMessage>(tryResult.errValue()) }
+            val sig = when (val tryResult = PayloadU16.read(r)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<DigitallySignedStruct, InvalidMessage>(tryResult.errValue()) }
+            return Result.Ok<DigitallySignedStruct, InvalidMessage>(DigitallySignedStruct(scheme = scheme, sig = sig))
         }
     }
 }

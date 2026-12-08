@@ -6,53 +6,51 @@ package io.github.kotlinmania.rustls.x509
 /**
  * Prepend stuff to `bytes` to put it in a DER SEQUENCE.
  */
-internal fun wrapInSequence(bytes: ByteArray): ByteArray = asn1Wrap(DER_SEQUENCE_TAG, bytes, byteArrayOf())
+public fun wrapInSequence(bytes: List<UByte>): List<UByte> = asn1Wrap(DER_SEQUENCE_TAG, bytes, listOf())
 
 /**
  * Prepend stuff to `bytesA` + `bytesB` to put it in a DER SEQUENCE.
  */
-internal fun wrapConcatInSequence(bytesA: ByteArray, bytesB: ByteArray): ByteArray = asn1Wrap(DER_SEQUENCE_TAG, bytesA, bytesB)
+public fun wrapConcatInSequence(bytesA: List<UByte>, bytesB: List<UByte>): List<UByte> = asn1Wrap(DER_SEQUENCE_TAG, bytesA, bytesB)
 
 /**
  * Prepend stuff to `bytes` to put it in a DER BIT STRING.
  */
-internal fun wrapInBitString(bytes: ByteArray): ByteArray = asn1Wrap(DER_BIT_STRING_TAG, byteArrayOf(0), bytes)
+public fun wrapInBitString(bytes: List<UByte>): List<UByte> = asn1Wrap(DER_BIT_STRING_TAG, listOf(0u.toUByte()), bytes)
 
 /**
  * Prepend stuff to `bytes` to put it in a DER OCTET STRING.
  */
-internal fun wrapInOctetString(bytes: ByteArray): ByteArray = asn1Wrap(DER_OCTET_STRING_TAG, bytes, byteArrayOf())
+public fun wrapInOctetString(bytes: List<UByte>): List<UByte> = asn1Wrap(DER_OCTET_STRING_TAG, bytes, listOf())
 
-private fun asn1Wrap(tag: UByte, bytesA: ByteArray, bytesB: ByteArray): ByteArray {
-    val length = bytesA.size.toLong() + bytesB.size.toLong()
-    require(length <= Int.MAX_VALUE - 6L) { "DER encoding exceeds Kotlin byte-array capacity" }
-    val len = length.toInt()
+public fun asn1Wrap(tag: UByte, bytesA: List<UByte>, bytesB: List<UByte>): List<UByte> {
+    val len = bytesA.size + bytesB.size
     return if (len <= 0x7f) {
         // Short form
-        val ret = ByteArray(2 + len)
-        ret[0] = tag.toByte()
-        ret[1] = len.toByte()
-        bytesA.copyInto(ret, 2)
-        bytesB.copyInto(ret, 2 + bytesA.size)
+        val ret = ArrayList<UByte>(2 + len)
+        ret.add(tag)
+        ret.add(len.toUByte())
+        ret.addAll(bytesA)
+        ret.addAll(bytesB)
         ret
     } else {
         // Long form
-        val size = ByteArray(4) { index -> (len ushr (24 - index * 8)).toByte() }
-        val leadingZeroBytes = size.indexOfFirst { it != 0.toByte() }.let { if (it < 0) size.size else it }
+        val size = run { val rawBits = len.toUInt(); ubyteArrayOf((rawBits shr 24).toUByte(), (rawBits shr 16).toUByte(), (rawBits shr 8).toUByte(), rawBits.toUByte()) }
+        val leadingZeroBytes = run { val optRecv0 = size.indexOfFirst({ x -> x != 0 }).takeIf { it >= 0 }; val optDefault0 = size.size; optRecv0 ?: optDefault0 }
         check(leadingZeroBytes < size.size)
         val encodedBytes = size.size - leadingZeroBytes
-        val ret = ByteArray(2 + encodedBytes + len)
-        ret[0] = tag.toByte()
-        ret[1] = (0x80 + encodedBytes).toByte()
-        size.copyInto(ret, 2, leadingZeroBytes)
-        bytesA.copyInto(ret, 2 + encodedBytes)
-        bytesB.copyInto(ret, 2 + encodedBytes + bytesA.size)
-        ret
+        val ret1 = ArrayList<UByte>(2 + encodedBytes + len)
+        ret1.add(tag)
+        ret1.add(0x80u.toUByte() + encodedBytes.toUByte())
+        ret1.addAll(((size).sliceArray(leadingZeroBytes until size.size)))
+        ret1.addAll(bytesA)
+        ret1.addAll(bytesB)
+        ret1
     }
 }
 
-private val DER_SEQUENCE_TAG: UByte = 0x30u
+public val DER_SEQUENCE_TAG: UByte = 0x30u.toUByte()
 
-private val DER_BIT_STRING_TAG: UByte = 0x03u
+public val DER_BIT_STRING_TAG: UByte = 0x03u.toUByte()
 
-private val DER_OCTET_STRING_TAG: UByte = 0x04u
+public val DER_OCTET_STRING_TAG: UByte = 0x04u.toUByte()

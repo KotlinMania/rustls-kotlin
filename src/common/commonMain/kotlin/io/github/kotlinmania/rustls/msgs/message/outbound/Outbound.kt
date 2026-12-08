@@ -3,19 +3,20 @@
 
 package io.github.kotlinmania.rustls.msgs.message.outbound
 
+import io.github.kotlinmania.rustlang.core.cmp.min
+import io.github.kotlinmania.rustlang.core.mem.get
+import io.github.kotlinmania.rustlang.core.num.saturatingSub
+import io.github.kotlinmania.rustlang.core.result.Result
+import io.github.kotlinmania.rustlang.core.slice.len
+import io.github.kotlinmania.rustlang.core.str.len
 import io.github.kotlinmania.rustls.enums.ContentType
 import io.github.kotlinmania.rustls.enums.ProtocolVersion
-import io.github.kotlinmania.rustls.enums.fromUByte
-import io.github.kotlinmania.rustls.enums.fromUShort
 import io.github.kotlinmania.rustls.msgs.base.Payload
-import io.github.kotlinmania.rustls.msgs.codec.ByteSlice
-import io.github.kotlinmania.rustls.msgs.codec.MutableByteSlice
 import io.github.kotlinmania.rustls.msgs.codec.Reader
-import io.github.kotlinmania.rustls.msgs.codec.codecUShort
+import io.github.kotlinmania.rustls.msgs.message.HEADER_SIZE
+import io.github.kotlinmania.rustls.msgs.message.MAX_PAYLOAD
 import io.github.kotlinmania.rustls.msgs.message.MessageError
 import io.github.kotlinmania.rustls.msgs.message.PlainMessage
-import io.github.kotlinmania.rustls.msgs.message.headerSize
-import io.github.kotlinmania.rustls.msgs.message.maxPayload
 import io.github.kotlinmania.rustls.recordlayer.RecordLayer
 
 /**
@@ -24,18 +25,20 @@ import io.github.kotlinmania.rustls.recordlayer.RecordLayer
  * This outbound type borrows its "to be encrypted" payload from the "user".
  * It is used for fragmenting and is consumed by encryption.
  */
-public class OutboundPlainMessage(
+public open class OutboundPlainMessage(
     public var typ: ContentType,
     public var version: ProtocolVersion,
     public var payload: OutboundChunks,
 ) {
-    internal fun encodedLen(recordLayer: RecordLayer): Int = headerSize + recordLayer.encryptedLen(payload.len())
-    internal fun toUnencryptedOpaque(): OutboundOpaqueMessage {
-        val body = PrefixedPayload.withCapacity(payload.len())
-        body.extendFromChunks(payload)
-        return OutboundOpaqueMessage(typ, version, body)
+    public open fun encodedLen(recordLayer: RecordLayer): Int = HEADER_SIZE + recordLayer.encryptedLen(this.payload.len())
+
+    public open fun toUnencryptedOpaque(): OutboundOpaqueMessage {
+        var payload = PrefixedPayload.withCapacity(this.payload.len())
+        payload.extendFromChunks(this.payload)
+        return OutboundOpaqueMessage(version = this.version, typ = this.typ, payload = payload)
     }
-    public override fun toString(): String = "OutboundPlainMessage { typ: $typ, version: $version, payload: $payload }"
+
+    public companion object
 }
 
 /**
@@ -45,83 +48,121 @@ public class OutboundPlainMessage(
  * Multiple can hold non fragmented or empty payloads.
  */
 public sealed class OutboundChunks {
-    /** A single byte slice. Contrary to Multiple, this uses a single pointer indirection. */
-    public data class Single(
-        public val value: List<UByte>,
-    ) : OutboundChunks()
+    /**
+     * A single byte slice. Contrary to `Multiple`, this uses a single pointer indirection
+     */
+    public data class Single(public var value: List<UByte>) : OutboundChunks()
+    /**
+     * A collection of chunks (byte slices)
+     * and cursors to single out a fragmented range of bytes.
+     * OutboundChunks assumes that start <= end
+     */
+    public data class Multiple(public var chunks: List<List<UByte>>, public var start: Int, public var end: Int) : OutboundChunks()
 
-    /** Borrowed chunks and cursors selecting a fragmented range. Assumes start <= end. */
-    public data class Multiple(
-        public val chunks: List<List<UByte>>,
-        public val start: Int,
-        public val end: Int,
-    ) : OutboundChunks()
-
-    public fun clone(): OutboundChunks =
-        when (this) {
-            is Single -> Single(value)
-            is Multiple -> Multiple(chunks, start, end)
-        }
-
-    /** Flatten the slices to an owned vector of bytes. */
-    public fun toVec(): List<UByte> = ArrayList<UByte>(len()).also { copyToVec(it) }
-
-    /** Append all bytes to a vector. */
-    public fun copyToVec(vec: MutableList<UByte>) {
-        forEachSegment { vec.addAll(it) }
+    /**
+     * Flatten the slice of byte slices to an owned vector of bytes
+     */
+    public open fun toVec(): List<UByte> {
+        val vec = ArrayList<UByte>(this.len())
+        this.copyToVec(vec)
+        return vec
     }
-    internal fun forEachSegment(action: (List<UByte>) -> Unit) {
+
+    /**
+     * Append all bytes to a vector
+     */
+    public open fun copyToVec(vec: MutableList<UByte>) {
         when (this) {
-            is Single -> action(value)
+            is Single -> {
+                val (chunk) = this as Single
+                vec.addAll(chunk)
+            }
             is Multiple -> {
+                val chunks = (this as Multiple).chunks
+                val start = (this as Multiple).start
+                val end = (this as Multiple).end
                 var size = 0
-                for (chunk in chunks) {
-                    val previous = size
-                    size += chunk.size
-                    if (size <= start || previous >= end) continue
-                    val from = maxOf(0, start - previous)
-                    val to = minOf(chunk.size, end - previous)
-                    action(chunk.subList(from, to))
+                for (chunk1 in chunks.iter()) {
+                    val psize = size
+                    val len = chunk1.len()
+                    size += len
+                    if (size <= start || psize >= end) {
+                        continue
+                    }
+                    val start1 = start.saturatingSub(psize)
+                    val end1 =
+                        if (end - psize < len) {
+                            end - psize
+                        } else {
+                            len
+                        }
+                    vec.addAll(chunk1[start1 until end1])
                 }
             }
         }
     }
 
-    /** Split around an index, clamping indices beyond the end. */
-    public fun splitAt(mid: Int): ChunkSplit {
-        require(mid >= 0)
-        return when (this) {
+    /**
+     * Split self in two, around an index
+     * Works similarly to `splitAt` in the core library, except it doesn't panic if out of bound
+     */
+    public open fun splitAt(mid: Int): Pair<OutboundChunks, OutboundChunks> =
+        when (this) {
             is Single -> {
-                val at = minOf(mid, value.size)
-                ChunkSplit(Single(value.subList(0, at)), Single(value.subList(at, value.size)))
+                val (chunk) = this as Single
+                val mid1 = Ord.min(mid, chunk.size)
+                Pair(OutboundChunks.Single(((chunk).subList(0, mid1))), OutboundChunks.Single(((chunk).subList(mid1, (chunk).size))))
             }
             is Multiple -> {
-                val at = minOf(start.toLong() + mid, end.toLong()).toInt()
-                ChunkSplit(Multiple(chunks, start, at), Multiple(chunks, at, end))
+                val chunks = (this as Multiple).chunks
+                val start = (this as Multiple).start
+                val end = (this as Multiple).end
+                val mid2 = Ord.min(start + mid, end)
+                Pair(OutboundChunks.Multiple(chunks = chunks, start = start, end = mid2), OutboundChunks.Multiple(chunks = chunks, start = mid2, end = end))
             }
         }
-    }
-    public fun isEmpty(): Boolean = len() == 0
-    public fun len(): Int =
-        when (this) {
-            is Single -> value.size
-            is Multiple -> end - start
-        }
-    public companion object {
-        /** Create borrowed chunks, adding default cursors for a fragmented payload. */
-        public fun new(chunks: List<List<UByte>>): OutboundChunks = if (chunks.size == 1) Single(chunks[0]) else Multiple(chunks, 0, chunks.sumOf { it.size })
 
-        /** Create a payload with a single empty slice. */
-        public fun newEmpty(): OutboundChunks = Single(emptyList())
-        public fun from(payload: List<UByte>): OutboundChunks = Single(payload)
+    /**
+     * Returns true if the payload is empty
+     */
+    public open fun isEmpty(): Boolean = this.len() == 0
+
+    /**
+     * Returns the cumulative length of all chunks
+     */
+    public open fun len(): Int =
+        when (this) {
+            is Single -> {
+                val (chunk) = this as Single
+                chunk.size
+            }
+            is Multiple -> {
+                val start = (this as Multiple).start
+                val end = (this as Multiple).end
+                end - start
+            }
+        }
+
+    public companion object {
+        /**
+         * Create a payload from a slice of byte slices.
+         * If fragmented the cursors are added by default: start = 0, end = length
+         */
+        public fun new(chunks: List<List<UByte>>): OutboundChunks =
+            if (chunks.size == 1) {
+                OutboundChunks.Single(chunks[0])
+            } else {
+                OutboundChunks.Multiple(chunks = chunks, start = 0, end = chunks.map({ chunk -> chunk.len() }).sum())
+            }
+
+        /**
+         * Create a payload with a single empty slice
+         */
+        public fun newEmpty(): OutboundChunks = OutboundChunks.Single(listOf())
+
+        public fun from(payload: List<UByte>): OutboundChunks = OutboundChunks.Single(payload)
     }
 }
-
-/** Concrete typed representation of the two borrowed halves of a split. */
-public data class ChunkSplit(
-    public val before: OutboundChunks,
-    public val after: OutboundChunks,
-)
 
 /**
  * A TLS frame, named `TLSPlaintext` in the standard.
@@ -129,127 +170,128 @@ public data class ChunkSplit(
  * This outbound type owns all memory for its interior parts.
  * It results from encryption and is used for io write.
  */
-public class OutboundOpaqueMessage(
+public open class OutboundOpaqueMessage(
     public var typ: ContentType,
     public var version: ProtocolVersion,
     public var payload: PrefixedPayload,
 ) {
-    public fun clone(): OutboundOpaqueMessage = OutboundOpaqueMessage(typ, version, payload.clone())
+    public open fun clone(): OutboundOpaqueMessage = OutboundOpaqueMessage(typ, version, payload)
 
-    /** Consume this payload and return its encoded record vector. */
-    public fun encode(): List<UByte> {
-        val length = payload.len()
-        val encoded = payload.takeStorage()
-        val versionValue = fromUShort(this.version).toInt()
-        encoded[0] = fromUByte(typ).toByte()
-        encoded[1] = (versionValue ushr 8).toByte()
-        encoded[2] = versionValue.toByte()
-        encoded[3] = (length ushr 8).toByte()
-        encoded[4] = length.toByte()
-        return encoded.asUByteArray().asList()
+    public open fun encode(): List<UByte> {
+        val length = this.payload.len().toUShort()
+        val encodedPayload = this.payload.value
+        encodedPayload[0] = this.typ.into()
+        run { val dstTmp0 = encodedPayload; val srcTmp0 = this.version.toArray(); for (idxTmp0 in srcTmp0.indices) dstTmp0[(1) + idxTmp0] = srcTmp0[idxTmp0] }
+        run { val dstTmp1 = encodedPayload; val srcTmp1 = (run { val rawBits = (length).toUInt(); ubyteArrayOf((rawBits shr 8).toUByte(), rawBits.toUByte()) }); for (idxTmp1 in srcTmp1.indices) dstTmp1[(3) + idxTmp1] = srcTmp1[idxTmp1] }
+        return encodedPayload
     }
 
     /**
      * Force conversion into a plaintext message.
-     * Only use this for known plaintext. Ciphertext must be decrypted by a MessageDecrypter.
+     *
+     * This should only be used for messages that are known to be in plaintext. Otherwise, the
+     * `OutboundOpaqueMessage` should be decrypted into a `PlainMessage` using a `MessageDecrypter`.
      */
-    public fun intoPlainMessage(): PlainMessage = PlainMessage(typ, version, Payload.Owned.fromOwnedBytes(payload.takeBody()))
-    public override fun toString(): String = "OutboundOpaqueMessage { typ: $typ, version: $version, payload: $payload }"
-    public companion object {
-        /** Construct an opaque message, moving its body into the payload field. */
-        public fun new(typ: ContentType, version: ProtocolVersion, payload: PrefixedPayload): OutboundOpaqueMessage = OutboundOpaqueMessage(typ, version, payload)
+    public open fun intoPlainMessage(): PlainMessage = PlainMessage(version = this.version, typ = this.typ, payload = Payload.Owned(this.payload.asRef().toMutableList()))
 
-        /** Decode a record. MessageError distinguishes valid prefixes from invalid data. */
-        public fun read(r: Reader): Result<OutboundOpaqueMessage> {
-            val header = readOpaqueMessageHeader(r).getOrElse { return Result.failure(it) }
-            val content = r.take(header.len) ?: return Result.failure(MessageError.TooShortForLength)
-            return Result.success(OutboundOpaqueMessage(header.typ, header.version, PrefixedPayload.from(content)))
+    public companion object {
+        /**
+         * Construct a new `OpaqueMessage` from constituent fields.
+         *
+         * `body` is moved into the `payload` field.
+         */
+        public fun new(typ: ContentType, version: ProtocolVersion, payload: PrefixedPayload): OutboundOpaqueMessage = OutboundOpaqueMessage(typ = typ, version = version, payload = payload)
+
+        /**
+         * Construct by decoding from a [Reader].
+         *
+         * `MessageError` allows callers to distinguish between valid prefixes (might
+         * become valid if we read more data) and invalid data.
+         */
+        public fun read(r: Reader): Result<OutboundOpaqueMessage, MessageError> {
+            val (typ, version, len) = when (val tryResult = readOpaqueMessageHeader(r)) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<OutboundOpaqueMessage, MessageError>(tryResult.errValue()) }
+            val content = when (val tryResult = (r.take(len.toInt())?.let { Result.Ok<OutboundOpaqueMessage, MessageError>(it) } ?: Result.Err<OutboundOpaqueMessage, MessageError>(MessageError.TooShortForLength))) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<OutboundOpaqueMessage, MessageError>(tryResult.errValue()) }
+            return Result.Ok<OutboundOpaqueMessage, MessageError>(OutboundOpaqueMessage(typ = typ, version = version, payload = PrefixedPayload.from(content)))
         }
     }
 }
 
-public class PrefixedPayload private constructor(
-    bytes: ByteArray,
-    private var used: Int,
-) {
-    private var storage: ByteArray? = bytes
-    private fun active(): ByteArray = checkNotNull(storage) { "prefixed payload has been consumed" }
-    public fun clone(): PrefixedPayload = PrefixedPayload(active().copyOf(used), used)
-    private fun reserve(additional: Int) {
-        require(additional >= 0 && additional <= Int.MAX_VALUE - used)
-        val bytes = active()
-        val required = used + additional
-        if (required > bytes.size) storage = bytes.copyOf(maxOf(required.toLong(), bytes.size.toLong() * 2).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
-    }
-    public fun extendFromSlice(slice: List<UByte>) {
-        reserve(slice.size)
-        val bytes = active()
-        if (slice is ByteSlice) {
-            slice.storage.copyInto(bytes, used, slice.offset, slice.offset + slice.size)
-        } else {
-            for (i in slice.indices) bytes[used + i] = slice[i].toByte()
+public open class PrefixedPayload(
+    public var value: List<UByte>,
+) : AsRef<List<UByte>>, AsMut<List<UByte>> {
+    public var field0: List<UByte>
+        get() = value
+        set(v) {
+            value = v
         }
-        used += slice.size
-    }
-    public fun extendFromChunks(chunks: OutboundChunks) {
-        reserve(chunks.len())
-        chunks.forEachSegment { extendFromSlice(it) }
-    }
-    public fun truncate(len: Int) {
-        require(len >= 0)
-        active()
-        used = minOf(used.toLong(), len.toLong() + headerSize).toInt()
-    }
-    internal fun len(): Int {
-        active()
-        return used - headerSize
+
+    public open fun clone(): PrefixedPayload = PrefixedPayload(value)
+
+    public open fun extendFromSlice(slice: List<UByte>) {
+        this.value.extendFromSlice(slice)
     }
 
-    /** Borrowed views exclude the reserved record header and cannot survive mutation/reallocation. */
-    public fun asRef(): ByteSlice = ByteSlice.from(active()).slice(headerSize, used)
-    public fun asMut(): MutableByteSlice = MutableByteSlice.from(active()).slice(headerSize, used)
-    public fun extend(iter: Iterable<UByte>) {
-        for (byte in iter) {
-            reserve(1)
-            active()[used++] = byte.toByte()
-        }
+    public open fun extendFromChunks(chunks: OutboundChunks) {
+        chunks.copyToVec(this.value)
     }
-    internal fun takeStorage(): ByteArray {
-        val bytes = active()
-        storage = null
-        return if (bytes.size == used) bytes else bytes.copyOf(used)
+
+    public open fun truncate(len: Int) {
+        this.value.truncate(len + HEADER_SIZE)
     }
-    internal fun takeBody(): ByteArray {
-        val bytes = active()
-        val body = bytes.copyOfRange(headerSize, used)
-        storage = null
-        return body
+
+    public open fun len(): Int = this.value.size - HEADER_SIZE
+
+    public open fun asRef(): List<UByte> = ((this.value).subList(HEADER_SIZE, (this.value).size))
+
+    public open fun asMut(): MutableList<UByte> = ((this.value).subList(HEADER_SIZE, (this.value).size))
+
+    public open fun <T : Iterable<UByte>> extend(iter: T) {
+        this.value.extend(iter)
     }
-    public override fun toString(): String = "PrefixedPayload(${active().take(used).map { it.toUByte() }})"
+
     public companion object {
         public fun withCapacity(capacity: Int): PrefixedPayload {
-            require(capacity >= 0 && capacity <= Int.MAX_VALUE - headerSize)
-            return PrefixedPayload(ByteArray(headerSize + capacity), headerSize)
+            val prefixedPayload = ArrayList<UByte>(HEADER_SIZE + capacity)
+            prefixedPayload.resize(HEADER_SIZE, 0)
+            return PrefixedPayload(prefixedPayload)
         }
-        public fun from(content: List<UByte>): PrefixedPayload = withCapacity(content.size).also { it.extendFromSlice(content) }
+
+        public fun from(content: List<UByte>): PrefixedPayload {
+            val payload = ArrayList<UByte>(HEADER_SIZE + content.size)
+            payload.extend(UByteArray(HEADER_SIZE) { 0u.toUByte() })
+            payload.extend(content)
+            return PrefixedPayload(payload)
+        }
+
+        public fun from(content: UByteArray, n: Int = 0): PrefixedPayload = PrefixedPayload.from(content, n)
     }
 }
 
-internal data class RecordHeader(
-    val typ: ContentType,
-    val version: ProtocolVersion,
-    val len: Int,
-)
-internal fun readOpaqueMessageHeader(r: Reader): Result<RecordHeader> {
-    val typ = ContentType.read(r).getOrElse { return Result.failure(MessageError.TooShortForHeader) }
+public fun readOpaqueMessageHeader(r: Reader): Result<Triple<ContentType, ProtocolVersion, UShort>, MessageError> {
+    val typ = when (val tryResult = ContentType.read(r).mapErr({ MessageError.TooShortForHeader })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Triple<ContentType, ProtocolVersion, UShort>, MessageError>(tryResult.errValue()) }
     // Don't accept any new content-types.
-    if (typ is ContentType.Unknown) return Result.failure(MessageError.InvalidContentType)
-    val version = ProtocolVersion.read(r).getOrElse { return Result.failure(MessageError.TooShortForHeader) }
-    // Preserve the source enum guard: unknown versions must be 0x03XX.
-    if (version is ProtocolVersion.Unknown && (fromUShort(version).toInt() and 0xff00) != 0x0300) return Result.failure(MessageError.UnknownProtocolVersion)
-    val len = codecUShort(r).getOrElse { return Result.failure(MessageError.TooShortForHeader) }.toInt()
-    // Reject undersize messages, per RFC8446 section 5.1 and RFC5246 section 6.2.1.
-    if (typ != ContentType.ApplicationData && len == 0) return Result.failure(MessageError.InvalidEmptyPayload)
-    if (len >= maxPayload) return Result.failure(MessageError.MessageTooLarge)
-    return Result.success(RecordHeader(typ, version, len))
+    if (typ is ContentType.Unknown) {
+        return Result.Err<Triple<ContentType, ProtocolVersion, UShort>, MessageError>(MessageError.InvalidContentType)
+    }
+    val version = when (val tryResult = ProtocolVersion.read(r).mapErr({ MessageError.TooShortForHeader })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Triple<ContentType, ProtocolVersion, UShort>, MessageError>(tryResult.errValue()) }
+    // Accept only versions 0x03XX for any XX.
+    when {
+        version is ProtocolVersion.Unknown && (version.value and 0xff00) != 0x0300 -> {
+            val (v) = version
+            return Result.Err<Triple<ContentType, ProtocolVersion, UShort>, MessageError>(MessageError.UnknownProtocolVersion)
+        }
+        else -> {}
+    }
+    val len = when (val tryResult = UShort.read(r).mapErr({ MessageError.TooShortForHeader })) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Triple<ContentType, ProtocolVersion, UShort>, MessageError>(tryResult.errValue()) }
+    // Reject undersize messages
+    // implemented per section 5.1 of RFC8446 (TLSv1.3)
+    // per section 6.2.1 of RFC5246 (TLSv1.2)
+    if (typ != ContentType.ApplicationData && len == 0) {
+        return Result.Err<Triple<ContentType, ProtocolVersion, UShort>, MessageError>(MessageError.InvalidEmptyPayload)
+    }
+    // Reject oversize messages
+    if (len >= MAX_PAYLOAD) {
+        return Result.Err<Triple<ContentType, ProtocolVersion, UShort>, MessageError>(MessageError.MessageTooLarge)
+    }
+    return Result.Ok<Triple<ContentType, ProtocolVersion, UShort>, MessageError>(Triple(typ, version, len))
 }
